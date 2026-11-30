@@ -8,7 +8,7 @@ dynamic = ["version"]
 description = "Find a phone's wireless-debugging adb port, keep it connected, and record its screen"
 readme = "README.md"
 requires-python = ">=3.10"
-license = "GPL-3.0-only"
+license = "GPL-3.0-or-later"
 license-files = ["LICENSE"]
 authors = [{ name = "MBanucu", email = "MBanucu@users.noreply.github.com" }]
 keywords = ["adb", "android", "termux", "screenrecord", "mdns", "wireless-debugging", "testing"]
