@@ -17,7 +17,7 @@ pip install "adb-harness[mdns]"   # and python-zeroconf, which adb-connect needs
 |---|---|---|
 | `adb-connect` | finds the wireless-debugging port over mDNS and runs `adb connect` | `adb`, `zeroconf` |
 | `adb-watch` | loop that reconnects whenever the device list goes empty | `adb`, `adb-connect` |
-| `capture` | one recording for a run, an event beside each moment, and the exact frame for an event | `adb`, `ffmpeg`, screenstream (optional) |
+| `capture` | one recording for a run, an event beside each moment, and the exact frame for an event | `adb`, screenstream (pinned, installed on first use), `ffmpeg` for `frames` |
 
 ## Use as a library
 
@@ -45,12 +45,16 @@ raise `NoAdb` when adb is missing, `NoMdns` when python-zeroconf is, and
 `NotConnected` when no address answers.
 
 `capture.Session` owns start, event and stop. `event(name, data=None)` appends
-one line, so a hundred moments cost a hundred appends and no adb calls.
+one line, so a hundred moments cost a hundred appends and no adb calls; with
+`ui=True` each event is also one `ui_marker` control call, which is what puts
+it on the recording's own device clock.
 `stop()` returns a `Recording`: `video` and `sidecar` are paths, `events` is the
 mapped list, `data` is the sidecar dict, and `frame_for(name)` is the first
 mapped event of that name (`frames_for` keeps every moment of a repeated name).
 Stop raises `CaptureFailed` instead of exiting. ffmpeg is only needed by
-`capture frames`, not by recording or mapping.
+`capture frames`, not by recording or mapping. `source="auto"` and
+`source="stream"` both require screenstream; `source="screenrecord"` is the
+explicit rescue, and `ui=True` refuses it.
 
 `watch.Watcher(interval=15, max_attempts=0, on_event=None)` is the reconnect loop
 as an object: `.run()` blocks until `.stop()` or the attempt bound, `.status()`
@@ -110,10 +114,16 @@ and `1` if not. `--quiet` leaves the log alone but still writes the JSON objects
 ## capture
 
 ```sh
-capture start --dir out/capture     # one recording for the run
+capture start --dir out/capture     # one screenstream recording for the run
+capture start --ui                  # ... and the UI stream: events, gestures, snapshots
 capture start --serial S            # the device to record, when two are attached
-capture start --json                # {"recording":true,"source":"...","dir":"..."}
-capture event session:typed         # mark a moment; no adb call
+capture start --json                # {"recording":true,"source":"stream","screenstream":{...}}
+capture event session:typed         # mark a moment; one ui_marker call with --ui
+capture tap 540 1200                # tap a point (or --id/--text)
+capture swipe 540 0 540 1000        # one swipe
+capture sequence 'tap-text Continue; wait-quiet 500'
+capture wait --text Continue --ms 3000
+capture snapshot --format json      # write snapshot-NN.json into --dir
 capture stop                        # stop, and map events to frames
 capture show                        # every event of a recording, with its frame
 capture show --json                 # the sidecar as one object, with a schema
@@ -124,37 +134,44 @@ capture --version                   # print the version and exit
 
 Every capture subcommand accepts `--serial` (before or after the verb). `start`
 records it and `stop` uses it, so two attached devices are not ambiguous;
-`event`, `show` and `frames` accept it for a caller that writes one command line
-shape.
+`event`, the UI verbs, `show` and `frames` accept it for a caller that writes one
+command line shape.
 
 `stop` keeps the video, the events and a sidecar in `--dir`; `frames` takes a
 single frame out of the recording when somebody asks, which is what a screenshot
 is for once the run is over. The mapping is exact rather than "the video starts
-when I pressed start": every frame carries its presentation time in the device's
-elapsed-realtime clock, which is the same clock `/proc/uptime` reports, so a
-moment logged on this side becomes the frame that was on screen then.
+when I pressed start": every frame carries its device time in the sidecar the
+app writes, so a moment the device timed is the frame that was on screen then.
 
-Two ways to record, one mapping. `start` prefers **screenstream**: it brings the
-app up, subscribes to its H.264 stream, and `stop` saves what arrived as a
-fragmented MP4 — one hardware encode, no second process competing for the
-display, and the device time in the file's own init segment. When that cannot
-run (app not installed, projection not granted, port silent) it falls back to the
-device's **screenrecord** and says why; `--source stream` or `--source
-screenrecord` pins one, and `--source auto` is the default. `screenrecord` writes
-its frame times into a metadata track beside the video instead, so the sidecar's
-`sync` block differs in one field (`base_ns` for the stream, the track's own
-`epoch_offset_ns` for screenrecord) while the events come out the same.
+**screenstream is the recording.** `start` installs the pinned APK, starts its
+recorder (and, with `--ui`, its accessibility recorder), and `stop` finalises and
+pulls `screen.mp4` and `screen.frames.csv`. `--source auto` (the default) and
+`--source stream` are the same success path: when the app cannot start, `start`
+exits `1` with `reason: "stream-unavailable"` and leaves no sidecar, rather than
+quietly producing a file that looks like the same thing.
 
-A machine that has never had the app installed does not need a build step: `start`
-checks `pm path`, and when the app is missing it takes the APK from the latest
-GitHub release (`gh release download`), checks it against the checksum the release
-carries, and installs it — 4 s from nothing to a recording, measured here. `--apk
-PATH` or `CAPTURE_APK` uses a build from a checkout instead, and a download that
-does not match its checksum is refused rather than installed.
+`--source screenrecord` is an explicit rescue for a break-glass run. It uses the
+device's own recorder, whose Winscope metadata track times every frame, and it
+cannot open the UI stream: `--ui` with it is a usage error. The sidecar records
+`source`, `why`, `degraded` and the screenstream `{version, sha256, apk, ui}`
+(null for a rescue), so a later reader can tell the two apart.
 
-`frames` needs `ffmpeg` on `PATH`; `stop` says what the offset between the two
-clocks was, and where the device is older than that metadata track (Android 12
-and older) screenrecord itself has no per-frame times to offer.
+A machine that has never had the app installed does not need a build step: the
+release APK for the pinned `0.5.1` and its `.sha256` are fetched once with `gh
+release download`, checked against that checksum and a compiled-in SHA-256, and
+cached. `--apk PATH` or `CAPTURE_APK` uses a build from a checkout instead;
+`--apk-version` names its `versionName` and `--apk-sha256` requires an exact
+file. An APK that does not match is refused rather than installed.
+
+The UI verbs are one control call each; `event` with `--ui` is one `ui_marker`
+call whose returned `device_ns` goes into the event, so it needs no host/device
+offset. The UI artifacts (`index.csv`, `events.ndjson`, `actions.jsonl`,
+`latest.json`, snapshots) are pulled into `--dir` by `stop`.
+
+`frames` needs `ffmpeg` on `PATH`; the mapping itself needs only the frame times
+in the sidecar. On a device older than the metadata track (Android 12 and older)
+the `screenrecord` rescue has no per-frame times to offer, and its sidecar says
+so.
 
 ## Machine-readable output
 
@@ -189,8 +206,12 @@ carries the `detail` adb-connect last said.
 `capture start --json` names the recording that started:
 
 ```json
-{"schema":"capture-start","version":1,"recording":true,"source":"stream","dir":"out/capture","serial":"127.0.0.1:38109"}
+{"schema":"capture-start","version":1,"recording":true,"source":"stream","dir":"out/capture","serial":"127.0.0.1:38109","screenstream":{"version":"0.5.1","sha256":"9383...ddba","apk":"~/.cache/adb-harness/screenstream-0.5.1.apk","ui":true}}
 ```
+
+A rescue run has `"source":"screenrecord"` and `"screenstream":null`. A start that
+cannot bring the stream up is one failure object with
+`"reason":"stream-unavailable"` and a non-zero exit; nothing was started.
 
 `capture show --json` is the sidecar `stop` wrote, with the schema added rather
 than a second format. Written back to a file it is a `--sidecar` for `frames`:
@@ -201,7 +222,7 @@ capture frames --sidecar out/capture/shown.json --event session:typed --out out/
 ```
 
 ```json
-{"schema":"capture-recording","version":1,"recording":"recording.mp4","source":"screenrecord","size":1843200,"duration":12.34,"events":[{"name":"session:typed","host":51.02,"timed":"host","frame":8,"since_frame_ms":21.0,"video_s":0.264}],"frames":[51000000000,51033000000],"sync":{"clock":"elapsed","unit_ns":1000000000,"frame_count":2,"epoch_offset_ns":0,"offset":-49.9,"offset_samples":2,"offset_spread_ms":2.1,"round_trip_ms":18.4}}
+{"schema":"capture-recording","version":1,"recording":"screen.mp4","source":"stream","why":"screenstream 0.5.1 stream (auto)","degraded":false,"screenstream":{"version":"0.5.1","sha256":"9383...ddba","apk":"~/.cache/adb-harness/screenstream-0.5.1.apk","ui":true},"size":1843200,"duration":12.34,"events":[{"name":"session:typed","host":51.02,"data":{"device_ns":"51021000000"},"timed":"device","frame":8,"since_frame_ms":21.0,"video_s":0.264}],"frames":[51000000000,51033000000],"sync":{"clock":"elapsed","unit_ns":1000000000,"frame_count":2,"base_ns":51000000000,"offset":-49.9,"offset_samples":2,"offset_spread_ms":2.1,"round_trip_ms":18.4}}
 ```
 
 `--quiet` suppresses progress lines for `adb-connect`, `start` and the watcher's
@@ -215,7 +236,7 @@ One table, used by all three commands:
 | code | meaning |
 |---|---|
 | `0` | success |
-| `1` | failed to connect or record: nothing advertised, a port that nothing answers, no device, screenrecord would not start, frames could not be written |
+| `1` | failed to connect or record: nothing advertised, a port that nothing answers, no device, a screenstream run that cannot start (`stream-unavailable`), screenrecord would not start, frames could not be written |
 | `2` | usage error: an unknown flag, a missing verb or argument, `--at` that is not seconds, nothing asked for with `frames` |
 | `3` | a prerequisite is missing: no `adb`, no `python-zeroconf`, or no `ffmpeg` for `frames` |
 
@@ -251,7 +272,8 @@ module:
 
 | file | module it covers |
 |---|---|
-| `tests/test_capture.py` | `capture.py`'s event-to-frame mapping, over a synthetic MP4 of the shape `screenrecord` writes: an `ftyp`, a `moov` with a metadata track whose one sample is a Winscope payload, and that sample in `mdat`. Checks the frame that was on screen, how long before the event it appeared, the container time it gets, events the device timed itself, events before the first and after the last frame, a container and metadata track that disagree, both magic versions, the elapsed clock winning over the monotonic one, no metadata track, frame times out of order, and a truncated file. |
+| `tests/test_capture.py` | `capture.py`'s event-to-frame mapping, over a synthetic MP4 of the shape `screenrecord` writes: an `ftyp`, a `moov` with a metadata track whose one sample is a Winscope payload, and that sample in `mdat`. Checks the frame that was on screen, how long before the event it appeared, the container time it gets, events the device timed itself, events before the first and after the last frame, a container and metadata track that disagree, both magic versions, the elapsed clock winning over the monotonic one, no metadata track, frame times out of order, and a truncated file. Also the source decision and the APK pin. |
+| `tests/test_capture_stream.py` | the stream path without a phone: a fake `screenstream_client.run.Run` writes `run.json`, `start`/`event`/`tap`/`snapshot`/`stop` run as separate processes, an event gets the marker's `device_ns`, the sidecar names `screen.mp4` and the pin, the UI artifacts are kept, a stream failure is `stream-unavailable`, and the explicit `screenrecord` rescue is recorded as such. |
 | `tests/test_connect_deviceless.py` | `connect.py`'s `attached`, `adb`, `discover`, `find` and `connect`. The fake adb covers a device table with offline and unauthorised entries, an already-attached device, a named serial, and the `stale-port` and `no-service` JSON reasons. Real `zeroconf.ServiceInfo` objects fed through `discover`'s callback cover the connect service winning over the pairing one, a phone advertising its own loopback address, no service within the timeout, and two advertised phones where the one that answers wins. Those cases skip with the reason when the optional `zeroconf` extra is not installed; the fake-adb cases do not need it. |
 | `tests/test_watch_deviceless.py` | `watch.py`'s `Watcher` and `--status`. Three ticks at a millisecond interval cover one `adb-connect` per tick with no device, a repeated failure whose log line waits ten minutes, a device that appears causing an attached exit, the JSON state-change stream, and status with a live pidfile, no pidfile and a stale one. |
 | `tests/test_capture_lifecycle.py` | `capture.py`'s `Session` order: `stop` with no `start`, two `start`s on one session, an event before `start` (raised by the library, a no-op from the command), `show` with no recording, and a sidecar whose video is missing, each with the documented error or exit code. |
@@ -269,21 +291,27 @@ manual dispatch). It boots an API 35 `google_apis` x86_64 AVD with KVM and runs
   is a failed job, not a skipped one;
 - installs this checkout into a throwaway virtualenv and asks `adb-connect
   --json` for the attached serial, asserting that `source` is `attached`;
-- records `screenrecord` into `out/emulator`, changes the screen with `input
-  keyevent`/`input swipe`, marks an event, stops, and asserts a non-empty MP4,
-  its sidecar, and a frame mapped to the event;
+- starts the pinned screenstream app with `--ui`, proves no `screenrecord`
+  process is running beside it, changes the screen with `input
+  keyevent`/`input swipe`, marks an event, taps, snapshots, stops, and asserts a
+  non-empty `screen.mp4`, the version/SHA in start and sidecar, the device-timed
+  event, the UI artifacts, and the frame mapped to that event;
+- makes `auto` fail on a missing APK and asserts it exits non-zero, says
+  `stream-unavailable`, leaves no sidecar and starts no `screenrecord`;
+- records the explicit `--source screenrecord` rescue and asserts
+  `source=screenrecord`, no screenstream block and a `why` that says why;
 - exercises `adb-watch --status --json` against the attached serial;
 - uses `ffprobe`/`ffmpeg` only when they are already present; the base recording
   and mapping path still needs nothing beyond `adb` and the package.
 
-On failure the job uploads `out/emulator/` — the recording, sidecar, events and
-the JSON from each command. The scope is deliberately narrow:
+On failure the job uploads `out/emulator/` — both recordings, the sidecars,
+events and the JSON from each command. The scope is deliberately narrow:
 **attached-emulator smoke only**. It does not cover the wireless mDNS/reconnect
-path, screenstream's app path, the MediaTek encoder, real-radio behaviour or an
-exact Blackview XPLORE 2. Those still need the self-hosted phone and
-`android-accessible-terminal`'s e2e suite. The workflow runs on `main`, not on
-pull requests, so the first green is the post-merge run; a pull request can only
-show the preflight and the deviceless suite.
+path, the MediaTek encoder, real-radio behaviour or an exact Blackview XPLORE 2.
+Those still need the self-hosted phone and `android-accessible-terminal`'s e2e
+suite. The workflow runs on `main`, not on pull requests, so the first green is
+the post-merge run; a pull request can only show the preflight and the deviceless
+suite.
 
 The attached-emulator job covers recording, pulling and mapping against a real
 Android runtime. Wireless reconnect after a reboot, the vendor encoder and

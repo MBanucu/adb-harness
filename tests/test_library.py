@@ -151,7 +151,12 @@ class CaptureLibraryTest(unittest.TestCase):
                 mock.patch.object(capture, "container_pts",
                                   return_value=[0.0, 0.033]), \
                 mock.patch.object(capture.Stream, "start",
-                                  return_value={"reader_pid": 0}), \
+                                  return_value={
+                                      "why": "screenstream 0.5.1 stream (auto)",
+                                      "screenstream": {"version": "0.5.1",
+                                                       "sha256": "a" * 64,
+                                                       "ui": False},
+                                      "recording_from_ns": 51_000_000_000}), \
                 mock.patch.object(capture.Stream, "stop",
                                   side_effect=self.fake_stop()) as stop:
             session = self.session()
@@ -187,7 +192,12 @@ class CaptureLibraryTest(unittest.TestCase):
                 mock.patch.object(capture, "container_pts",
                                   return_value=[0.0, 0.033]), \
                 mock.patch.object(capture.Stream, "start",
-                                  return_value={"reader_pid": 0}), \
+                                  return_value={
+                                      "why": "screenstream 0.5.1 stream (auto)",
+                                      "screenstream": {"version": "0.5.1",
+                                                       "sha256": "a" * 64,
+                                                       "ui": False},
+                                      "recording_from_ns": 51_000_000_000}), \
                 mock.patch.object(capture.Stream, "stop",
                                   side_effect=self.fake_stop()):
             session = self.session()
@@ -221,7 +231,12 @@ class CaptureLibraryTest(unittest.TestCase):
                 mock.patch.object(capture, "container_pts",
                                   return_value=[0.0, 0.033]), \
                 mock.patch.object(capture.Stream, "start",
-                                  return_value={"reader_pid": 0}), \
+                                  return_value={
+                                      "why": "screenstream 0.5.1 stream (auto)",
+                                      "screenstream": {"version": "0.5.1",
+                                                       "sha256": "a" * 64,
+                                                       "ui": False},
+                                      "recording_from_ns": 51_000_000_000}), \
                 mock.patch.object(capture.Stream, "stop",
                                   side_effect=self.fake_stop()):
             with self.session() as session:
@@ -241,6 +256,11 @@ class CaptureSerialTest(unittest.TestCase):
         parser = capture.build_parser()
         for argv in (["start", "--serial", "B"],
                      ["event", "--serial", "B", "a-name"],
+                     ["tap", "--serial", "B", "1", "2"],
+                     ["swipe", "--serial", "B", "1", "2", "3", "4"],
+                     ["sequence", "--serial", "B", "tap-text Continue"],
+                     ["wait", "--serial", "B", "--text", "Continue"],
+                     ["snapshot", "--serial", "B"],
                      ["stop", "--serial", "B"],
                      ["show", "--serial", "B"],
                      ["frames", "--serial", "B"],
@@ -257,7 +277,12 @@ class CaptureSerialTest(unittest.TestCase):
                 mock.patch.object(capture, "sample_clock", clock), \
                 mock.patch.object(capture, "host_clock", return_value=1.0), \
                 mock.patch.object(capture.Stream, "start",
-                                  return_value={"reader_pid": 0}):
+                                  return_value={
+                                      "why": "screenstream 0.5.1 stream (auto)",
+                                      "screenstream": {"version": "0.5.1",
+                                                       "sha256": "a" * 64,
+                                                       "ui": False},
+                                      "recording_from_ns": 51_000_000_000}):
             code, out, err = run_main(
                 capture, ["start", "--dir", self.dir, "--serial", "B",
                           "--source", "stream", "--json"])

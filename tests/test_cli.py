@@ -255,7 +255,11 @@ class CaptureJsonTest(unittest.TestCase):
 
     def start(self, *argv, stream=None):
         stream = stream or mock.patch.object(
-            capture.Stream, "start", return_value={"reader_pid": 1234})
+            capture.Stream, "start",
+            return_value={"why": "screenstream 0.5.1 stream (auto)",
+                          "screenstream": {"version": "0.5.1",
+                                           "sha256": "a" * 64, "ui": False},
+                          "recording_from_ns": 51_000_000_000})
         with mock.patch.object(capture.shutil, "which",
                                return_value="/usr/bin/adb"), \
                 mock.patch.object(capture, "adb",
@@ -278,17 +282,28 @@ class CaptureJsonTest(unittest.TestCase):
         self.assertTrue(data["recording"])
         self.assertEqual(data["source"], "stream")
         self.assertEqual(data["dir"], self.dir)
+        self.assertEqual(data["screenstream"]["version"], "0.5.1")
+        self.assertEqual(data["screenstream"]["sha256"], "a" * 64)
+        self.assertFalse(data["screenstream"]["ui"])
         self.assertTrue(os.path.isfile(os.path.join(self.dir, capture.STATE)))
 
-    def test_quiet_hides_the_fallback_but_keeps_the_final_line(self):
+    def test_quiet_keeps_the_stream_line(self):
+        code, out, err = self.start("--quiet")
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertIn("stream recording", out)
+
+    def test_a_stream_failure_is_a_non_zero_start(self):
         fallback = mock.patch.object(
             capture.Stream, "start",
             side_effect=capture.SourceUnavailable("no app"))
-        code, out, err = self.start("--quiet", stream=fallback)
-        self.assertEqual(code, 0)
-        self.assertEqual(err, "")
-        self.assertNotIn("falling back", out)
-        self.assertIn("screenrecord recording", out)
+        code, out, err = self.start("--json", stream=fallback)
+        data = json.loads(out)
+        self.assertEqual((code, err), (1, ""))
+        self.assertFalse(data["ok"])
+        self.assertEqual(data["reason"], "stream-unavailable")
+        self.assertIn("--source screenrecord", data["detail"])
+        self.assertFalse(os.path.exists(os.path.join(self.dir, capture.STATE)))
 
     def test_no_device_is_a_record_failure(self):
         with mock.patch.object(capture.shutil, "which",

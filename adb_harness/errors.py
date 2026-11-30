@@ -9,7 +9,8 @@ exceptions instead of a process that exits.
     NotConnected   no device answered: nothing advertised, a stale port, or no
                    device in the `device` state
     CaptureFailed  a recording could not start, stop, or be mapped
-    SourceUnavailable  one way of recording cannot run here; `auto` falls back
+    SourceUnavailable  the recording source cannot run here; `auto` and
+                   `stream` require screenstream, `screenrecord` is the rescue
 """
 
 
@@ -39,4 +40,4 @@ class CaptureFailed(HarnessError):
 
 
 class SourceUnavailable(HarnessError):
-    """A way of recording cannot run here, and `auto` should try screenrecord."""
+    """The recording source cannot run here; `auto`/`stream` need screenstream."""

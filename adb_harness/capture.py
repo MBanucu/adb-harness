@@ -18,26 +18,32 @@ A test suite can skip the shell and keep the recording in process:
     from adb_harness import capture
 
     with capture.Session(dir="out/capture", serial=serial) as run:
-        run.event("check:diag")       # a file append: no process, no adb call
+        run.event("check:diag")       # one append; one control call with ui=True
         frames = run.stop()           # Recording(video, sidecar, events)
         frame = frames.frame_for("check:diag")
 
-`Session.event` appends a line; `Session.stop` stops the recorder, maps the
-events to frames, writes the sidecar, and raises `CaptureFailed` when a step
-fails rather than exiting the process. ffmpeg is only needed to extract frames
-with `capture frames`, not to record or map them.
+`Session.event` appends a line (`Session(ui=True)` also makes one `ui_marker`
+control call); `Session.stop` stops the recorder, maps the events to frames,
+writes the sidecar, and raises `CaptureFailed` when a step fails rather than
+exiting the process. ffmpeg is only needed to extract frames with `capture
+frames`, not to record or map them.
 
-Two ways to record, one mapping
--------------------------------
-The recording is screenstream's H.264 stream when it can be had: `start` brings up
-the app, subscribes to its encoded port, and `stop` saves what arrived as a
-fragmented MP4. That stream carries the device clock's reading for its track's
-zero in its init segment, so a frame's time is the container's own pts plus that
-base - the same clock the raw stream and `/proc/uptime` use. `--source stream`
-insists on it; `--source auto` (the default) falls back to `screenrecord` when the
-app is not installed, cannot get the projection, or never starts, printing why.
+screenstream is the recording, and the UI stream is beside it
+------------------------------------------------------------
+The recording is screenstream's own run: `start` installs the pinned APK,
+starts its recorder (and, with `--ui`, its accessibility recorder), and `stop`
+finalises and pulls the MP4 and its frame sidecar. Every frame has a device time
+from the app's sidecar, so an event marked with `--ui` is the control reply's
+`device_ns` itself - one clock, no host/device fit.
 
-The fallback is the device's own screenrecord, timed by its Winscope metadata
+There is one success path. `--source auto` (the default) and `--source stream`
+both mean "the stream"; when the app cannot start, `start` exits non-zero with
+`stream-unavailable` instead of leaving a screenrecord file that looks the same.
+`--source screenrecord` remains an explicit rescue for a break-glass run, and
+the sidecar records `source`, `why` and the screenstream version/SHA (null for a
+rescue) so a later reader can tell the two apart.
+
+The rescue is the device's own screenrecord, timed by its Winscope metadata
 track - the same clock, a different place to read it from. Everything after
 `stop` is the same for both: a frame time in device nanoseconds per frame, then
 the last frame at or before each event.
@@ -49,9 +55,11 @@ clock `/proc/uptime` reports, so a moment logged on the device and a frame in th
 video are comparable numbers rather than two clocks to be eyeballed at each other.
 `screenrecord` writes those times into a metadata track beside the video (
 `writeWinscopeMetadata` in frameworks/av's screenrecord.cpp: a magic string, the
-frame count, and one 64-bit timestamp per frame), while screenstream writes the
-reading for the track's zero once, in its init segment, and lets the container's
-pts say the rest. Either way this script ends up with one timestamp per frame.
+frame count, and one 64-bit timestamp per frame), while screenstream writes one
+`device_ns` per frame into `screen.frames.csv`, and this script reads it. If
+that sidecar is missing, the stream's init segment still carries the reading for
+the track's zero and the container's pts say the rest. Either way this script ends
+up with one timestamp per frame.
 
 It pairs those with the container's own pts, so an event becomes a frame index:
 the last frame presented at or before the event. An event therefore maps to the
@@ -88,14 +96,18 @@ from .device import adb, device_shell, host_clock, sample_clock  # noqa: F401
 from .errors import CaptureFailed, NoAdb, NotConnected, SourceUnavailable  # noqa: F401
 from .mp4 import MAGIC_V1, MAGIC_V2, boxes, container_pts, parse_metadata  # noqa: F401
 from .output import EXIT_FAILURE, EXIT_PREREQUISITE, EXIT_USAGE, emit
-from .sources import (BASE_UUID, REMOTE, STRATEGIES, RECORDING, STREAM_PORT,  # noqa: F401
-                      Screenrecord, Stream, cmd_read, stream_base)
+from .sources import (BASE_UUID, REMOTE, RUN_STATE, STRATEGIES, RECORDING,  # noqa: F401
+                      STREAM_PORT, Screenrecord, Stream, action as ui_action,
+                      cmd_read, mark_event, snapshot as ui_snapshot, stream_base)
 
 STATE = "capture.json"
 EVENTS = "events.jsonl"
 SIDECAR = "recording.json"
 SCHEMA_START = "capture-start"
 SCHEMA_RECORDING = "capture-recording"
+SCHEMA_ACTION = "capture-action"
+SCHEMA_EVENT = "capture-event"
+SCHEMA_STOP = "capture-stop"
 VERSION = "capture %s" % __version__
 
 
@@ -137,6 +149,33 @@ def append_event(directory, name, data=None):
         record["data"] = {str(key): str(value) for key, value in data.items()}
     with open(os.path.join(directory, EVENTS), "a") as handle:
         handle.write(json.dumps(record) + "\n")
+    return record
+
+
+def record_event(directory, name, data=None, serial="", ui=None):
+    """Append one event, anchored to the device clock when the UI stream is on.
+
+    Without `--ui` this stays one append. With it, one `ui_marker` control call
+    returns the device's `device_ns`, which goes into the event's `data` so
+    `stop` maps it without a host/device fit. A failed marker is not allowed to
+    break the run: the event still gets its host time and the host/device
+    fit is the fallback.
+    """
+    data = dict(data or {})
+    if ui is None:
+        try:
+            state = load_state(directory)
+        except CaptureFailed:
+            state = {}
+        ui = bool((state.get("screenstream") or {}).get("ui"))
+    if ui and not data.get("device_ns"):
+        try:
+            data["device_ns"] = str(mark_event(directory, name, serial=serial))
+        except (SourceUnavailable, RuntimeError, OSError, ValueError):
+            # One control call that did not answer: the host time is still a
+            # moment, and the sidecar will say it was timed that way.
+            pass
+    return append_event(directory, name, data)
 
 
 @dataclass(frozen=True)
@@ -180,18 +219,22 @@ class Session:
             frame = frames.frame_for("check:diag")
 
     The library path never prints. `on_note` receives the progress lines the
-    commands print (the fallback reason, a container/metadata frame-count
+    commands print (why the stream was chosen, a container/metadata frame-count
     mismatch); with no callback they are dropped.
     """
 
     def __init__(self, dir="out/capture", serial="", *, source="auto", size="",
-                 bit_rate="6M", apk="", on_note=None):
+                 bit_rate="6M", apk="", apk_version="", apk_sha256="", ui=False,
+                 on_note=None):
         self.dir = dir
         self.serial = serial
         self.source = source
         self.size = size
         self.bit_rate = bit_rate
         self.apk = apk
+        self.apk_version = apk_version
+        self.apk_sha256 = apk_sha256
+        self.ui = ui
         self.on_note = on_note
         self.state = {}
         self._started = False
@@ -207,10 +250,25 @@ class Session:
             raise NoAdb("adb is not in PATH")
 
     def start(self):
-        """Starts the recording and writes the state and the start event."""
+        """Starts the recording and writes the state and the start event.
+
+        `source=auto` and `source=stream` both require screenstream and raise
+        `SourceUnavailable` when it cannot start; there is no silent fallback.
+        `source=screenrecord` is the explicit rescue.
+        """
         if self._started:
             raise CaptureFailed("this session is already recording")
         self._require_adb()
+        requested = self.source
+        if requested in ("auto", "stream"):
+            chosen = "stream"
+        elif requested == "screenrecord":
+            chosen = "screenrecord"
+        else:
+            raise CaptureFailed("unknown source %r" % requested)
+        if chosen == "screenrecord" and self.ui:
+            raise CaptureFailed("--ui needs the screenstream source; screenrecord "
+                                "is a rescue without the UI stream")
         os.makedirs(self.dir, exist_ok=True)
         self.serial = self.serial or os.environ.get("ANDROID_SERIAL", "")
         if adb(["get-state"], self.serial).returncode != 0:
@@ -218,45 +276,60 @@ class Session:
         clock = sample_clock(self.serial)
         if clock is None:
             raise CaptureFailed("could not read the device clock")
-        chosen = self.source
-        if chosen == "auto":
-            # The stream is one encoder for a viewer, so it costs less than
-            # screenrecord on the device; when it cannot run, this is the
-            # recording that always can.
+        if chosen == "stream":
             try:
                 extra = Stream().start(self, self.serial)
-                chosen = "stream"
             except SourceUnavailable as why:
-                self._note("capture: %s; falling back to screenrecord" % why)
-                chosen = "screenrecord"
-                try:
-                    extra = Screenrecord().start(self, self.serial)
-                except SourceUnavailable as failed:
-                    raise CaptureFailed(str(failed)) from None
+                raise SourceUnavailable(
+                    "%s; the screenstream stream is the only success path "
+                    "(pass --source screenrecord for a rescue)" % why) from None
         else:
             try:
-                extra = STRATEGIES[chosen]().start(self, self.serial)
+                extra = Screenrecord().start(self, self.serial)
             except SourceUnavailable as why:
-                raise CaptureFailed(str(why)) from None
+                raise SourceUnavailable(str(why)) from None
+            extra = dict(extra)
+            extra["why"] = ("explicit --source screenrecord rescue; "
+                            "screenstream was not used")
+            extra["screenstream"] = None
         self.source = chosen
-        state = {"source": chosen, "serial": self.serial, "started": time.time(),
-                 "host_clock": host_clock(), "clock": [clock]}
+        state = {"source": chosen, "requested": requested, "serial": self.serial,
+                 "started": time.time(), "host_clock": host_clock(),
+                 "clock": [clock],
+                 "why": extra.pop("why", None),
+                 "degraded": bool(extra.pop("degraded", False)),
+                 "screenstream": extra.pop("screenstream", None)}
         state.update(extra)
         save_state(self.dir, state)
+        start_event = {}
+        if state.get("recording_from_ns") is not None:
+            # The app's own recording zero: the start event is on the same clock
+            # as the frames, so it needs no host/device offset either.
+            start_event["device_ns"] = state["recording_from_ns"]
+        start_line = {"name": "record:start", "host": host_clock()}
+        if start_event:
+            start_line["data"] = {key: str(value)
+                                  for key, value in start_event.items()}
         with open(os.path.join(self.dir, EVENTS), "w") as handle:
-            handle.write(json.dumps({"name": "record:start", "host": host_clock()}) + "\n")
+            handle.write(json.dumps(start_line) + "\n")
         self.state = state
         self._started = True
         return self
 
     def event(self, name, data=None):
-        """Marks a moment. A file append only: no process and no adb call."""
+        """Marks a moment.
+
+        Without `--ui` this is a file append only: no process and no adb call.
+        With it, one control call reads the device clock so the event does not
+        need the host/device fit.
+        """
         if self._recording is not None:
             raise CaptureFailed("this session has already stopped")
         if not self._started and not os.path.isfile(
                 os.path.join(self.dir, STATE)):
             raise CaptureFailed("no recording in %s (run start first)" % self.dir)
-        append_event(self.dir, name, data)
+        ui = (self.state.get("screenstream") or {}).get("ui") if self.state else None
+        record_event(self.dir, name, data, serial=self.serial, ui=ui)
         return self
 
     def stop(self, serial=None):
@@ -274,7 +347,11 @@ class Session:
         except SystemExit as stopped:
             message = stopped.code if isinstance(stopped.code, str) else "capture failed"
             raise CaptureFailed(message) from None
-        sidecar = self._finish(recording, state, meta, stop_sampled, extra)
+        except SourceUnavailable as why:
+            raise CaptureFailed(str(why)) from None
+        if extra:
+            state.update(extra)
+        sidecar = self._finish(recording, state, meta, stop_sampled)
         self._recording = Recording(
             video=recording,
             sidecar=os.path.join(self.dir, SIDECAR),
@@ -282,19 +359,29 @@ class Session:
             data=sidecar)
         return self._recording
 
-    def _finish(self, recording, state, meta, stop_sampled, extra=None):
+    def _finish(self, recording, state, meta, stop_sampled):
         """The sidecar both strategies end with: frame times, then the events on them."""
         pts = container_pts(recording)
+        duration = pts[-1] - pts[0] if len(pts) > 1 else 0.0
+        if meta and len(meta["frames"]) > 1:
+            # The frame times span the recording even when ffprobe is absent;
+            # a container that reports a longer span keeps that.
+            duration = max(duration,
+                           (meta["frames"][-1] - meta["frames"][0]) / meta["unit"])
         sidecar = {"recording": os.path.basename(recording),
                    "source": state.get("source", "screenrecord"),
+                   "degraded": bool(state.get("degraded", False)),
+                   "screenstream": state.get("screenstream"),
                    "size": os.path.getsize(recording),
-                   "duration": pts[-1] - pts[0] if len(pts) > 1 else 0.0,
+                   "duration": duration,
                    "events": [], "frames": []}
+        if state.get("why"):
+            sidecar["why"] = state["why"]
         if state.get("clock") and stop_sampled:
             state["clock"].append(stop_sampled)
         if meta is None:
             sidecar["sync"] = {"clock": "none", "accuracy_ms": None,
-                               "why": (extra or {}).get("why")
+                               "why": state.get("sync_why")
                                       or "this recording has no per-frame times"}
         else:
             sidecar["frames"] = meta["frames"]
@@ -305,8 +392,6 @@ class Session:
                 # A stream's frames are its own pts plus this base, so the file that
                 # produced them is in the sidecar too: the mapping explains itself.
                 sidecar["sync"]["base_ns"] = meta["base_ns"]
-            if extra:
-                sidecar["sync"].update(extra)
             clocks = state.get("clock") or []
             if clocks:
                 offsets = [sample["offset"] for sample in clocks]
@@ -349,11 +434,18 @@ class Session:
 
 
 def cmd_start(args):
+    if getattr(args, "ui", False) and getattr(args, "source", "auto") == "screenrecord":
+        return fail(args, SCHEMA_START, "ui-needs-stream",
+                    "capture: --ui needs the screenstream source; --source "
+                    "screenrecord is a rescue without the UI stream", EXIT_USAGE)
     session = Session(dir=args.dir, serial=getattr(args, "serial", ""),
                       source=getattr(args, "source", "auto"),
                       size=getattr(args, "size", ""),
                       bit_rate=getattr(args, "bit_rate", "6M"),
                       apk=getattr(args, "apk", ""),
+                      apk_version=getattr(args, "apk_version", ""),
+                      apk_sha256=getattr(args, "apk_sha256", ""),
+                      ui=bool(getattr(args, "ui", False)),
                       on_note=None if (wants_json(args) or quiet(args)) else print)
     try:
         session.start()
@@ -363,51 +455,213 @@ def cmd_start(args):
     except NotConnected as why:
         return fail(args, SCHEMA_START, "no-device", "capture: %s" % why,
                     EXIT_FAILURE)
+    except SourceUnavailable as why:
+        reason = ("stream-unavailable"
+                  if getattr(args, "source", "auto") != "screenrecord"
+                  else "source-unavailable")
+        return fail(args, SCHEMA_START, reason, "capture: %s" % why,
+                    EXIT_FAILURE)
     except CaptureFailed as why:
         return fail(args, SCHEMA_START, "record-failed", "capture: %s" % why,
                     EXIT_FAILURE)
     if wants_json(args):
+        # `version` stays the JSON shape's version; the app's own version and
+        # SHA go in `screenstream`, the same block the sidecar carries.
         emit(SCHEMA_START, recording=True, source=session.source, dir=args.dir,
-             serial=session.serial)
+             serial=session.serial,
+             screenstream=session.state.get("screenstream"))
     else:
         print("capture: %s recording, events in %s"
               % (session.source, os.path.join(args.dir, EVENTS)))
     return 0
 
 
+def event_device_ns(record):
+    """The marker time in an event record as an int, or None when it has none."""
+    raw = (record.get("data") or {}).get("device_ns")
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return raw
+
+
 def cmd_event(args):
     directory = args.dir
-    if not os.path.isdir(directory):
-        return 0
-    if not os.path.isfile(os.path.join(directory, STATE)):
+    name = args.name
+    if not os.path.isdir(directory) or not os.path.isfile(
+            os.path.join(directory, STATE)):
+        # Before start this is a no-op; --json still gets one object so a
+        # scripted caller can see that nothing was written.
+        if wants_json(args):
+            emit(SCHEMA_EVENT, ok=True, recorded=False, name=name,
+                 device_ns=None, events=None)
         return 0
     data = {}
     for pair in args.data or []:
         key, _, value = pair.partition("=")
         data[key.strip()] = value.strip()
-    append_event(directory, args.name, data)
+    record = record_event(directory, name, data,
+                          serial=getattr(args, "serial", ""))
+    if wants_json(args):
+        emit(SCHEMA_EVENT, ok=True, recorded=True, name=name,
+             device_ns=event_device_ns(record),
+             events=os.path.join(directory, EVENTS),
+             host=record.get("host"))
+    return 0
+
+
+def ui_fail(args, reason, message):
+    return fail(args, SCHEMA_ACTION, reason, message, EXIT_USAGE)
+
+
+def run_action(args, operation, **values):
+    directory = args.dir
+    if not os.path.isfile(os.path.join(directory, RUN_STATE)):
+        return fail(args, SCHEMA_ACTION, "no-recording",
+                    "capture: no screenstream run in %s (run start --ui first)"
+                    % directory, EXIT_FAILURE)
+    try:
+        result = ui_action(directory, operation,
+                           serial=getattr(args, "serial", ""), **values)
+    except (SourceUnavailable, RuntimeError, OSError, ValueError) as why:
+        return fail(args, SCHEMA_ACTION, "action-failed", "capture: %s" % why,
+                    EXIT_FAILURE)
+    if wants_json(args):
+        emit(SCHEMA_ACTION, ok=True, **result)
+    else:
+        print("capture: %s %s%s"
+              % (result.get("method"), result.get("instruction"),
+                 "  device_ns %s" % result["device_ns"]
+                 if result.get("device_ns") is not None else ""))
+    return 0
+
+
+def cmd_tap(args):
+    point = list(getattr(args, "point", []) or [])
+    resource_id = getattr(args, "resource_id", "")
+    text = getattr(args, "text", "")
+    if resource_id and text:
+        return ui_fail(args, "usage", "capture: tap wants --id or --text, not both")
+    if resource_id or text:
+        if point:
+            return ui_fail(args, "usage",
+                           "capture: tap takes X Y or a selector, not both")
+        return run_action(args, "tap",
+                          **({"resource_id": resource_id} if resource_id
+                             else {"text": text}))
+    if len(point) != 2:
+        return ui_fail(args, "usage", "capture: tap wants X Y, --id ID or --text TEXT")
+    return run_action(args, "tap", x=point[0], y=point[1])
+
+
+def cmd_swipe(args):
+    points = list(getattr(args, "points", []) or [])
+    if len(points) != 4:
+        return ui_fail(args, "usage", "capture: swipe wants X1 Y1 X2 Y2")
+    return run_action(args, "swipe", x1=points[0], y1=points[1],
+                      x2=points[2], y2=points[3], ms=args.ms)
+
+
+def cmd_sequence(args):
+    instructions = [item for item in (getattr(args, "instructions", []) or [])
+                    if item.strip()]
+    if not instructions:
+        return ui_fail(args, "usage", "capture: sequence wants at least one instruction")
+    return run_action(args, "sequence", instructions=instructions)
+
+
+def wait_instruction(args):
+    """The capture app's wait grammar, built from the verb's flags."""
+    milliseconds = getattr(args, "ms", 0) or 0
+    text = getattr(args, "text", "")
+    resource_id = getattr(args, "resource_id", "")
+    change = getattr(args, "change", False)
+    quiet = getattr(args, "quiet", False)
+    gone = getattr(args, "gone", False)
+    if change or quiet:
+        if text or resource_id or gone or (change and quiet):
+            return None
+        if change:
+            return "wait-change" + (" %d" % milliseconds if milliseconds else "")
+        return "wait-quiet %d" % (milliseconds or 500)
+    if bool(text) == bool(resource_id):
+        return None
+    selector = ("id=%s" % resource_id) if resource_id else ("text=%s" % text)
+    if '"' in selector or ";" in selector:
+        return None
+    verb = "wait-gone" if gone else "wait"
+    return '%s "%s"%s' % (verb, selector,
+                          " %d" % milliseconds if milliseconds else "")
+
+
+def cmd_wait(args):
+    instruction = wait_instruction(args)
+    if instruction is None:
+        return ui_fail(
+            args, "usage",
+            "capture: wait wants --text/--id and optional --ms/--gone, or "
+            "--change, or --quiet --ms")
+    return run_action(args, "wait", instruction=instruction)
+
+
+def cmd_snapshot(args):
+    directory = args.dir
+    if not os.path.isfile(os.path.join(directory, RUN_STATE)):
+        return fail(args, SCHEMA_ACTION, "no-recording",
+                    "capture: no screenstream run in %s (run start --ui first)"
+                    % directory, EXIT_FAILURE)
+    try:
+        result = ui_snapshot(directory, serial=getattr(args, "serial", ""),
+                             format=args.format)
+    except (SourceUnavailable, RuntimeError, OSError, ValueError) as why:
+        return fail(args, SCHEMA_ACTION, "action-failed", "capture: %s" % why,
+                    EXIT_FAILURE)
+    if wants_json(args):
+        emit(SCHEMA_ACTION, ok=True, method="ui", result=0,
+             path=result["path"])
+    else:
+        print("capture: snapshot %s" % result["path"])
     return 0
 
 
 def cmd_stop(args):
     session = Session(dir=args.dir, serial=getattr(args, "serial", ""),
-                      on_note=print)
+                      on_note=None if wants_json(args) else print)
     try:
         recording = session.stop()
     except NoAdb as why:
-        print("capture: %s" % why, file=sys.stderr)
-        return EXIT_PREREQUISITE
+        return fail(args, SCHEMA_STOP, "no-adb", "capture: %s" % why,
+                    EXIT_PREREQUISITE)
     except CaptureFailed as why:
-        print("capture: %s" % why, file=sys.stderr)
-        return EXIT_FAILURE
-    print_summary(args.dir, recording.data)
+        return fail(args, SCHEMA_STOP, "stop-failed", "capture: %s" % why,
+                    EXIT_FAILURE)
+    sidecar = recording.data
+    if wants_json(args):
+        events = sidecar.get("events") or []
+        emit(SCHEMA_STOP, ok=True, dir=args.dir,
+             source=sidecar.get("source"),
+             recording=sidecar.get("recording"),
+             size=sidecar.get("size"),
+             duration=sidecar.get("duration"),
+             frames=len(sidecar.get("frames") or ()),
+             events=len(events),
+             mapped_events=sum(1 for event in events if "frame" in event),
+             degraded=bool(sidecar.get("degraded")),
+             why=sidecar.get("why"),
+             sync=sidecar.get("sync"))
+    else:
+        print_summary(args.dir, sidecar)
     return 0
 
 
 def finish(args, state, recording, meta, stop_sampled, extra=None):
     """Kept for callers of the old internal helper; the CLI uses `Session`."""
     session = Session(dir=args.dir, on_note=print)
-    sidecar = session._finish(recording, state, meta, stop_sampled, extra)
+    if extra:
+        state.update(extra)
+    sidecar = session._finish(recording, state, meta, stop_sampled)
     print_summary(args.dir, sidecar)
     return 0
 
@@ -415,7 +669,8 @@ def finish(args, state, recording, meta, stop_sampled, extra=None):
 def map_events(directory, sidecar):
     frames = sidecar.get("frames") or []
     sync = sidecar.get("sync") or {}
-    pts = container_pts(os.path.join(directory, RECORDING))
+    reference = sidecar.get("recording") or RECORDING
+    pts = container_pts(os.path.join(directory, reference))
     out = []
     path = os.path.join(directory, EVENTS)
     if not os.path.isfile(path):
@@ -485,6 +740,19 @@ def print_summary(directory, sidecar):
     print("capture: %s  %.1f s  %.1f MB  %d frame(s)"
           % (sidecar["recording"], sidecar["duration"],
              sidecar["size"] / 1e6, len(frames)))
+    source = sidecar.get("source") or "screenrecord"
+    stream = sidecar.get("screenstream") or {}
+    if stream:
+        print("capture: source %s (screenstream %s, sha256 %s%s)"
+              % (source, stream.get("version"), stream.get("sha256"),
+                 ", UI on" if stream.get("ui") else ""))
+    else:
+        print("capture: source %s (no screenstream)" % source)
+    if sidecar.get("degraded"):
+        print("capture: degraded: %s"
+              % (sidecar.get("why") or "no reason recorded"))
+    elif sidecar.get("why"):
+        print("capture: %s" % sidecar["why"])
     if sync.get("clock") == "none":
         print("capture: no per-frame timestamps: events are not mapped")
         return
@@ -610,29 +878,90 @@ def build_parser():
     start = with_dir(sub.add_parser("start", help="start recording the device's screen"))
     start.add_argument("--size", default="", help="WxH; native by default")
     start.add_argument("--bit-rate", dest="bit_rate", default="6M")
-    # screenstream is the recording to prefer: one hardware encode, times on the
-    # device's clock, and no second process competing for the display. screenrecord
-    # is what records when it cannot run, and neither is required by the other.
+    # screenstream is the recording, not a preference: auto and stream both
+    # require it, and screenrecord is an explicit rescue for a break-glass run.
     start.add_argument("--source", choices=("auto", "stream", "screenrecord"),
                        default="auto",
-                       help="how to record: screenstream, falling back to "
-                            "screenrecord (default); stream; screenrecord")
+                       help="auto/stream: the screenstream stream, the only "
+                            "success path (default); screenrecord: an explicit "
+                            "rescue run")
+    start.add_argument("--ui", action="store_true",
+                       help="record the UI stream too: accessibility events, "
+                            "snapshots and actions.jsonl in --dir")
     start.add_argument("--apk", default="",
-                       help="APK to install when the screenstream app is missing "
-                            "(default: the latest GitHub release; CAPTURE_APK also "
-                            "works)")
+                       help="APK to install instead of the pinned release; "
+                            "CAPTURE_APK also works")
+    start.add_argument("--apk-version", dest="apk_version", default="",
+                       help="versionName of a named --apk (default: from its "
+                            "file name, else the pin)")
+    start.add_argument("--apk-sha256", dest="apk_sha256", default="",
+                       help="require a named --apk to have this SHA-256")
     start.add_argument("--json", action="store_true",
                        help="print one JSON object on stdout instead of prose")
     start.add_argument("--quiet", action="store_true",
                        help="no progress lines; the final output is still printed")
     start.set_defaults(run=cmd_start)
 
-    event = with_dir(sub.add_parser("event", help="mark a moment; no adb call"))
+    event = with_dir(sub.add_parser("event", help="mark a moment; no adb call "
+                                                   "unless --ui is recording"))
     event.add_argument("name")
     event.add_argument("--data", action="append", metavar="KEY=VALUE")
+    event.add_argument("--json", action="store_true",
+                       help="print the event that was written as one JSON object")
     event.set_defaults(run=cmd_event)
 
+    tap = with_dir(sub.add_parser("tap", help="tap a point, id or text"))
+    tap.add_argument("point", nargs="*", type=int, metavar="X Y")
+    tap.add_argument("--id", dest="resource_id", default="",
+                     help="the last part of a resource id")
+    tap.add_argument("--text", default="", help="a node's exact text")
+    tap.add_argument("--json", action="store_true",
+                     help="print the control reply as one JSON object")
+    tap.set_defaults(run=cmd_tap)
+
+    swipe = with_dir(sub.add_parser("swipe", help="swipe one straight line"))
+    swipe.add_argument("points", nargs=4, type=int,
+                       metavar=("X1", "Y1", "X2", "Y2"))
+    swipe.add_argument("--ms", type=int, default=200, help="gesture duration")
+    swipe.add_argument("--json", action="store_true",
+                       help="print the control reply as one JSON object")
+    swipe.set_defaults(run=cmd_swipe)
+
+    sequence = with_dir(sub.add_parser(
+        "sequence", help="run capture-app instructions in one control call"))
+    sequence.add_argument("instructions", nargs="+", metavar="INSTRUCTION")
+    sequence.add_argument("--json", action="store_true",
+                          help="print the control reply as one JSON object")
+    sequence.set_defaults(run=cmd_sequence)
+
+    wait = with_dir(sub.add_parser(
+        "wait", help="wait for a selector, an event or a quiet screen"))
+    wait.add_argument("--id", dest="resource_id", default="",
+                      help="the last part of a resource id")
+    wait.add_argument("--text", default="", help="a node's exact text")
+    wait.add_argument("--gone", action="store_true",
+                      help="wait until the selector no longer holds")
+    wait.add_argument("--change", action="store_true",
+                      help="wait for the next accessibility event")
+    wait.add_argument("--quiet", action="store_true",
+                      help="wait until the screen has said nothing")
+    wait.add_argument("--ms", type=int, default=0,
+                      help="milliseconds: a wait timeout, or the quiet window "
+                           "with --quiet (default: the app's)")
+    wait.add_argument("--json", action="store_true",
+                      help="print the control reply as one JSON object")
+    wait.set_defaults(run=cmd_wait)
+
+    snap = with_dir(sub.add_parser(
+        "snapshot", help="write one UI snapshot into --dir"))
+    snap.add_argument("--format", choices=("json", "xml", "text"), default="json")
+    snap.add_argument("--json", action="store_true",
+                      help="print the written path as one JSON object")
+    snap.set_defaults(run=cmd_snapshot)
+
     stop = with_dir(sub.add_parser("stop", help="stop, pull, and map the events to frames"))
+    stop.add_argument("--json", action="store_true",
+                      help="print the recording summary as one JSON object")
     stop.set_defaults(run=cmd_stop)
 
     show = with_dir(sub.add_parser("show", help="the mapped events of a recording"))
@@ -649,9 +978,10 @@ def build_parser():
     frames.add_argument("--sidecar", default="")
     frames.set_defaults(run=cmd_frames)
 
-    # The stream subscriber, started by `start` and stopped by `stop`.
+    # Kept as a compatibility verb: the 0.5.1 app records on the device and
+    # `stop` pulls its MP4, so `start` no longer runs a subscriber.
     read = with_dir(sub.add_parser(
-        "read", help="write the stream to the directory; start runs this"))
+        "read", help="write a raw stream to recording.mp4 (legacy helper)"))
     read.add_argument("--host", default="127.0.0.1")
     read.add_argument("--port", type=int, default=STREAM_PORT)
     read.set_defaults(run=cmd_read)
