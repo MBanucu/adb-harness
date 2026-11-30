@@ -1,25 +1,37 @@
 """The two ways to record the screen, and what each says about frame times.
 
-`screenrecord` writes a metadata track beside its video; screenstream writes the
-device clock's reading for its track's zero in the init segment of a fragmented
-MP4. Either way a frame ends up with a device time, which is what the mapping in
-capture.py needs.
+The stream is screenstream's own recording: `screenstream_client.run.Run` installs
+the pinned APK, starts the capture app, opens the UI stream when asked, and pulls
+an MP4 whose frame sidecar names every frame's device time. `capture` keeps the
+run's directory and adopts the helper's `run.json` on each later command, so a
+shell can write `start`, `event`, `tap` and `stop` as separate processes.
+
+`screenrecord` is still here as an explicit rescue. It is never chosen by
+`auto`: the device's own recorder writes a metadata track beside its video, and
+that track is the only thing that comes out the same as a stream.
 """
+import json
 import os
-import signal
 import socket
 import struct
-import subprocess
 import sys
 import time
 
-from .app import ACTIVITY, PACKAGE, STATUS, ensure_installed
+from . import app
+from .app import STATUS
 from .device import adb, device_shell
 from .errors import SourceUnavailable
 from .mp4 import boxes, container_pts, parse_metadata
 
 RECORDING = "recording.mp4"
 REMOTE = "/data/local/tmp/suite-capture.mp4"
+
+#: The screenstream helper's artifact names, and the contract between the two
+#: processes that make one capture. `run.json` is how `event`, `tap` and `stop`
+#: find the run `start` began.
+RUN_STATE = "run.json"
+STREAM_RECORDING = "screen.mp4"
+STREAM_TIMELINE = "screen.frames.csv"
 
 STREAM_PORT = 7101
 BASE_UUID = bytes.fromhex("6d42414e7563750073747265616d0001")
@@ -112,96 +124,259 @@ class Screenrecord:
         return recording, parse_metadata(recording), None
 
 
-class Stream:
-    """screenstream's H.264 stream on port 7101, saved as a fragmented MP4.
+def run_class():
+    """The helper's `Run` and `RunError`, imported only when a stream is wanted.
 
-    The stream carries the device clock's reading for its track's zero, so the
-    frame times are the container's own pts plus that base - the same clock the raw
-    stream's frame headers use, and no metadata track to keep in step.
+    It is a base dependency of this package, but keeping the import here means
+    `capture --help`, the screenrecord rescue and the watcher still work in an
+    environment where the client package was broken or half-installed.
+    """
+    try:
+        from screenstream_client.run import Run, RunError
+    except ImportError as missing:
+        raise SourceUnavailable(
+            "screenstream-client is not installed (%s); install "
+            "adb-harness with its dependencies" % missing) from None
+    return Run, RunError
+
+
+def _adb_prefix():
+    return os.environ.get("ADB", "adb")
+
+
+def _adopt(directory, serial=""):
+    """The `Run` a previous `capture start` began, rehydrated from its run.json.
+
+    `Run` is a context manager for one process; a capture is three commands in
+    three processes. The helper's document already holds everything `mark`,
+    `tap` and `stop` need, so adopting it is the smallest seam that keeps the
+    lifecycle in the helper instead of copying it here. The private fields are
+    the helper's own bookkeeping and the pin is exact (0.5.1).
+    """
+    path = os.path.join(directory, RUN_STATE)
+    if not os.path.isfile(path):
+        raise SourceUnavailable(
+            "no screenstream run.json in %s (run start first)" % directory)
+    try:
+        with open(path) as handle:
+            document = json.load(handle)
+    except (OSError, ValueError) as failed:
+        raise SourceUnavailable(
+            "the screenstream run.json in %s is unreadable: %s"
+            % (directory, failed)) from None
+    if not isinstance(document, dict):
+        raise SourceUnavailable(
+            "the screenstream run.json in %s is not an object" % directory)
+    Run, _ = run_class()
+    run = Run(
+        out=os.path.abspath(directory),
+        serial=serial or None,
+        apk=document.get("apk") or os.path.join(directory, "screenstream-app.apk"),
+        version=document.get("version") or app.PINNED_VERSION,
+        sha256=document.get("apk_sha256") or app.PINNED_SHA256,
+        record=bool(document.get("record", True)),
+        ui_record=bool(document.get("ui_record", False)),
+        adb=_adb_prefix(),
+    )
+    run._run = document
+    finished = document.get("state") not in ("starting", "running")
+    run._started = not finished
+    run._stopped = finished
+    run._recording_started = (bool(document.get("record", True))
+                              and document.get("recording_from_ns") is not None)
+    run._ui_record_started = bool(document.get("ui_record", False))
+    run._recording_from_ns = document.get("recording_from_ns")
+    run._recorded_ms = document.get("duration_ms")
+    run._touched_device = True
+    run._digest = document.get("apk_sha256") or ""
+    run._marks = list(document.get("marks") or [])
+    run._gestures = list(document.get("gestures") or [])
+    run._snapshots = list(document.get("snapshots") or [])
+    run._snapshot_n = len(run._snapshots)
+    run._errors = list(document.get("errors") or [])
+    return run
+
+
+def _ui_run(directory, serial=""):
+    run = _adopt(directory, serial)
+    if not run.run.get("ui_record"):
+        raise SourceUnavailable(
+            "the UI stream is off for this run; start it with --ui")
+    if run.run.get("state") not in ("running", "starting"):
+        raise SourceUnavailable(
+            "the UI recording has stopped; run capture stop first")
+    return run
+
+
+def mark_event(directory, name, note="", serial=""):
+    """One `ui_marker` call, returning the reply's unchanged `device_ns`."""
+    run = _ui_run(directory, serial)
+    return int(run.mark(name, note=note).device_ns)
+
+
+def _action_dict(action):
+    return {
+        "method": action.method,
+        "instruction": action.instruction,
+        "result": action.result,
+        "state": action.state,
+        "device_ns": action.device_ns,
+        "revision": action.revision,
+        "steps": action.steps,
+        "step": action.step,
+        "why": action.why,
+    }
+
+
+def action(directory, operation, *, serial="", **values):
+    """A UI gesture through the helper's typed wrappers, or a whole script."""
+    run = _ui_run(directory, serial)
+    if operation == "tap":
+        if values.get("resource_id"):
+            result = run.tap_id(values["resource_id"])
+        elif values.get("text"):
+            result = run.tap_text(values["text"])
+        else:
+            result = run.tap(values["x"], values["y"])
+    elif operation == "swipe":
+        result = run.swipe(values["x1"], values["y1"], values["x2"],
+                           values["y2"], values.get("ms", 200))
+    elif operation == "sequence":
+        result = run.sequence(*values["instructions"])
+    elif operation == "wait":
+        result = run.sequence(values["instruction"])
+    else:
+        raise ValueError("unknown UI operation %r" % operation)
+    return _action_dict(result)
+
+
+def snapshot(directory, *, serial="", format="json"):
+    """One UI snapshot, written into the run directory by the helper."""
+    run = _ui_run(directory, serial)
+    path = run.snapshot(format)
+    return {"path": os.path.relpath(path, os.path.abspath(directory))}
+
+
+class Stream:
+    """screenstream's run helper, which is the only successful recording source.
+
+    `start` installs the pinned APK (the release, unless `--apk` names a build),
+    starts the app's recorder and optionally the UI recorder, and leaves the
+    helper's `run.json` plus its artifacts in the capture directory. `stop`
+    adopts that run, finalises and pulls the MP4, the frame sidecar and the UI
+    files, restores the projection app-op and the accessibility settings, and
+    hands `capture` the frame times.
     """
 
     name = "stream"
 
     def start(self, args, serial):
-        # Without the app there is nothing to stream, and the recorder that would
-        # be the fallback needs nothing installed: the release APK is what makes
-        # a machine that has never run this suite work.
-        ensure_installed(getattr(args, "apk", ""), serial)
-        # A second launch of the activity ends the projection the first one owns, so
-        # a run begins from a stopped app rather than from whatever was left.
-        device_shell("am force-stop %s" % PACKAGE, serial)
-        # The projection dialog needs a hand on the screen; this app-op is the same
-        # grant without one. When it cannot be set the app asks, and `auto` falls back.
-        device_shell("appops set %s PROJECT_MEDIA allow" % PACKAGE, serial)
-        device_shell("rm -f %s" % STATUS, serial)
-        device_shell("am start -n %s" % ACTIVITY, serial)
-        for _ in range(60):
-            if device_status(serial).get("state") == "streaming":
-                break
-            time.sleep(0.1)
-        else:
+        try:
+            pinned = app.pin(getattr(args, "apk", ""),
+                             getattr(args, "apk_version", ""),
+                             getattr(args, "apk_sha256", ""))
+        except OSError as failed:
             raise SourceUnavailable(
-                "screenstream is not streaming (installed? projection allowed?)")
-        reader = subprocess.Popen(
-            [sys.executable, "-m", "adb_harness.capture", "--dir",
-             os.path.abspath(args.dir), "read", "--port", str(STREAM_PORT)],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            start_new_session=True)
-        for _ in range(30):
-            if device_status(serial).get("encoded_clients", "0") != "0":
-                return {"reader_pid": reader.pid, "port": STREAM_PORT}
-            time.sleep(0.1)
-        reader.terminate()
-        reader.wait(timeout=5)
-        device_shell("am start -n %s --ez stop true" % ACTIVITY, serial)
-        raise SourceUnavailable("nothing is listening on port %d" % STREAM_PORT)
+                "could not prepare the screenstream APK: %s" % failed) from None
+        ui = bool(getattr(args, "ui", False))
+        Run, RunError = run_class()
+        run = Run(
+            out=os.path.abspath(args.dir),
+            serial=serial or None,
+            apk=pinned.path,
+            version=pinned.version,
+            sha256=pinned.sha256,
+            record=True,
+            ui_record=ui,
+            adb=_adb_prefix(),
+        )
+        try:
+            run.start()
+        except RunError as failed:
+            raise SourceUnavailable(str(failed)) from None
+        except OSError as failed:
+            raise SourceUnavailable("could not run adb: %s" % failed) from None
+        requested = getattr(args, "source", "auto")
+        return {
+            "why": "screenstream %s stream (%s)"
+                   % (pinned.version,
+                      "auto" if requested == "auto" else "explicit --source stream"),
+            "screenstream": {"version": pinned.version,
+                             "sha256": pinned.sha256,
+                             "apk": pinned.path,
+                             "ui": ui},
+            "recording_from_ns": run.recording_from_ns,
+        }
 
     def stop(self, args, state, serial):
-        # Ending the projection closes the socket, so the reader finishes what it
-        # has rather than being cut off in the middle of a fragment.
-        device_shell("am start -n %s --ez stop true" % ACTIVITY, serial)
-        self._reap(state.get("reader_pid"))
-        for _ in range(50):
-            if device_status(serial).get("state") == "stopped":
-                break
-            time.sleep(0.1)
-        recording = os.path.join(args.dir, RECORDING)
-        if not os.path.isfile(recording) or os.path.getsize(recording) == 0:
-            sys.exit("capture: screenstream sent nothing; a screen that never "
-                     "changes sends no frames")
-        base = stream_base(recording)
-        if base is None:
-            return recording, None, {
-                "why": "the stream's init segment carried no device time"}
-        # The container's pts are relative to the track's zero, and the base is
-        # where that zero was on the device's clock.
-        frames = [base + int(round(point * 1e9))
-                  for point in container_pts(recording)]
-        return recording, {"clock": "elapsed", "unit": 1e9, "frames": frames,
-                           "base_ns": base}, None
-
-    @staticmethod
-    def _reap(pid):
-        """Waits for the reader to write what it has, then stops it."""
-        if not pid:
-            return
-        for _ in range(100):
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                return
-            time.sleep(0.05)
+        run = _adopt(args.dir, serial)
+        stop_error = ""
         try:
-            os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
+            # The helper restores the app-op and the accessibility settings even
+            # when a pull fails; the run directory is the record of what it could
+            # finalise.
+            run.stop(raise_errors=False)
+        except Exception as failed:  # noqa: BLE001 - a teardown path must return
+            stop_error = str(failed)
+        document = run.run
+        errors = [str(message) for message in (document.get("errors") or [])]
+        if stop_error and stop_error not in errors:
+            errors.append(stop_error)
+
+        recording = os.path.join(args.dir, STREAM_RECORDING)
+        if not os.path.isfile(recording) or os.path.getsize(recording) == 0:
+            raise SourceUnavailable(
+                "screenstream left no %s in %s%s"
+                % (STREAM_RECORDING, args.dir,
+                   ": " + "; ".join(errors) if errors else ""))
+
+        extra = {}
+        meta = None
+        timeline_path = os.path.join(args.dir, STREAM_TIMELINE)
+        if os.path.isfile(timeline_path):
+            try:
+                from screenstream_client.timeline import read_timeline
+                timeline = read_timeline(timeline_path)
+            except (ImportError, OSError, ValueError) as failed:
+                errors.append("the frame sidecar is unreadable: %s" % failed)
+                timeline = None
+            if timeline is not None and timeline.frames:
+                meta = {"clock": "elapsed", "unit": 1e9,
+                        "frames": [point.device_ns for point in timeline.frames]}
+                if timeline.recording_from_ns is not None:
+                    meta["base_ns"] = timeline.recording_from_ns
+        if meta is None:
+            # The app's MP4 carries the same private base in its init segment;
+            # without the CSV this is the one remaining place to read it from.
+            base = stream_base(recording)
+            points = container_pts(recording) if base is not None else []
+            if base is not None and points:
+                meta = {"clock": "elapsed", "unit": 1e9,
+                        "frames": [base + int(round(point * 1e9))
+                                   for point in points],
+                        "base_ns": base}
+                errors.append(
+                    "the app's frame sidecar was missing; frame times came from "
+                    "the init segment")
+        if meta is None:
+            extra["sync_why"] = ("screenstream left no frame sidecar and its "
+                                 "init segment carried no device time")
+        extra["degraded"] = bool(errors) or meta is None
+        if errors:
+            extra["why"] = "%s; %s" % (state.get("why") or "screenstream", "; ".join(errors))
+        return recording, meta, extra
 
 
 STRATEGIES = {"screenrecord": Screenrecord, "stream": Stream}
 
 
 def cmd_read(args):
-    """The stream subscriber: run in the background by `start --source stream`."""
+    """The legacy raw-frame subscriber: kept so an old invocation still works.
+
+    The 0.5.1 app records on the device and `stop` pulls the file, so `start`
+    does not run this. It still writes what a local raw stream sends to
+    `recording.mp4` for a caller that runs it by hand.
+    """
     deadline = time.monotonic() + 5
     while True:
         try:

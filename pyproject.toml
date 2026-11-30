@@ -23,12 +23,14 @@ classifiers = [
     "Topic :: Software Development :: Testing",
     "Topic :: System :: Systems Administration",
 ]
-# adb-connect needs python-zeroconf to ask mDNS, and only then: capture and
-# adb-watch work without it, so it is an extra rather than a dependency of
-# everything.
-dependencies = []
+# capture records through screenstream's run helper. The client is stdlib-only,
+# and this is the version whose `Run` and `content call` surface capture adopts;
+# the APK it installs is pinned separately in adb_harness/app.py.
+dependencies = ["screenstream-client==0.5.1"]
 
 [project.optional-dependencies]
+# python-zeroconf is only for adb-connect's mDNS lookup; capture and adb-watch
+# work without it.
 mdns = ["zeroconf>=0.36"]
 
 [project.urls]

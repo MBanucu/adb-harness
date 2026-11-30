@@ -9,18 +9,30 @@ is patched where the expected pts matter and left empty where they do not.
 """
 
 import hashlib
+import io
 import json
 import os
 import struct
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from adb_harness import app as installer  # noqa: E402
-from adb_harness import capture, sources  # noqa: E402
+from adb_harness import capture  # noqa: E402
+
+
+def run_main(module, argv):
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        try:
+            code = module.main(argv)
+        except SystemExit as stopped:
+            code = stopped.code if isinstance(stopped.code, int) else 1
+    return code, out.getvalue(), err.getvalue()
 
 
 # --- building a recording ----------------------------------------------------
@@ -339,45 +351,98 @@ class StrategyTest(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
 
-    def start(self, source, stream_says=None, expect_exit=False):
+    def start(self, source, stream_says=None, ui=False):
         args = mock.Mock(dir=self.directory.name, serial="S", size="",
-                         bit_rate="6M", source=source)
+                         bit_rate="6M", source=source, ui=ui, apk="",
+                         apk_version="", apk_sha256="")
         stream = (mock.patch.object(capture.Stream, "start", side_effect=stream_says)
                   if stream_says is not None
-                  else mock.patch.object(capture.Stream, "start",
-                                         return_value={"reader_pid": 1234}))
+                  else mock.patch.object(
+                      capture.Stream, "start",
+                      return_value={"why": "screenstream 0.5.1 stream (auto)",
+                                    "screenstream": {"version": "0.5.1",
+                                                     "sha256": "a" * 64,
+                                                     "ui": ui},
+                                    "recording_from_ns": 51_000_000_000}))
+        screenrecord = mock.patch.object(
+            capture.Screenrecord, "start",
+            return_value={"remote": capture.REMOTE})
         with mock.patch.object(capture.shutil, "which", return_value="/usr/bin/adb"), \
                 mock.patch.object(capture, "adb",
-                               return_value=mock.Mock(returncode=0)), \
+                                  return_value=mock.Mock(returncode=0)), \
                 mock.patch.object(capture, "sample_clock",
                                   return_value={"offset": 0.0, "error": 0.0}), \
                 mock.patch.object(capture, "host_clock", return_value=1.0), \
-                mock.patch.object(capture.Screenrecord, "start",
-                                  return_value={"remote": capture.REMOTE}), \
-                stream:
-            if expect_exit:
-                self.assertEqual(capture.cmd_start(args), capture.EXIT_FAILURE)
-                return None
-            capture.cmd_start(args)
-        with open(os.path.join(self.directory.name, capture.STATE)) as handle:
-            return json.load(handle)
+                stream as stream_start, screenrecord as screenrecord_start:
+            code = capture.cmd_start(args)
+        state = None
+        path = os.path.join(self.directory.name, capture.STATE)
+        if os.path.isfile(path):
+            with open(path) as handle:
+                state = json.load(handle)
+        return code, state, stream_start, screenrecord_start
 
-    def test_the_stream_is_the_default_and_leaves_a_reader_behind(self):
-        state = self.start("auto")
+    def test_the_stream_is_the_default(self):
+        code, state, stream_start, screenrecord_start = self.start("auto")
+        self.assertEqual(code, 0)
         self.assertEqual(state["source"], "stream")
-        self.assertEqual(state["reader_pid"], 1234)
-
-    def test_a_stream_that_cannot_run_falls_back_to_screenrecord(self):
-        state = self.start("auto", capture.SourceUnavailable("no app"))
-        self.assertEqual(state["source"], "screenrecord")
+        self.assertEqual(state["requested"], "auto")
+        self.assertEqual(state["screenstream"]["version"], "0.5.1")
+        self.assertEqual(state["recording_from_ns"], 51_000_000_000)
         self.assertNotIn("reader_pid", state)
+        stream_start.assert_called_once()
+        screenrecord_start.assert_not_called()
+
+    def test_auto_does_not_silently_land_on_screenrecord(self):
+        code, state, stream_start, screenrecord_start = self.start(
+            "auto", capture.SourceUnavailable("no app"))
+        self.assertEqual(code, capture.EXIT_FAILURE)
+        self.assertIsNone(state)
+        screenrecord_start.assert_not_called()
 
     def test_asking_for_the_stream_alone_does_not_fall_back(self):
-        self.start("stream", capture.SourceUnavailable("no app"), expect_exit=True)
+        code, state, stream_start, screenrecord_start = self.start(
+            "stream", capture.SourceUnavailable("no app"))
+        self.assertEqual(code, capture.EXIT_FAILURE)
+        self.assertIsNone(state)
+        screenrecord_start.assert_not_called()
+
+    def test_screenrecord_is_an_explicit_rescue(self):
+        code, state, stream_start, screenrecord_start = self.start("screenrecord")
+        self.assertEqual(code, 0)
+        self.assertEqual(state["source"], "screenrecord")
+        self.assertIsNone(state["screenstream"])
+        self.assertIn("explicit --source screenrecord", state["why"])
+        stream_start.assert_not_called()
+        screenrecord_start.assert_called_once()
+
+    def test_ui_with_screenrecord_is_a_usage_error(self):
+        code, state, stream_start, screenrecord_start = self.start(
+            "screenrecord", ui=True)
+        self.assertEqual(code, capture.EXIT_USAGE)
+        self.assertIsNone(state)
+        stream_start.assert_not_called()
+        screenrecord_start.assert_not_called()
+
+    def test_a_stream_failure_says_stream_unavailable(self):
+        with mock.patch.object(capture.shutil, "which", return_value="/usr/bin/adb"), \
+                mock.patch.object(capture, "adb",
+                                  return_value=mock.Mock(returncode=0)), \
+                mock.patch.object(capture, "sample_clock",
+                                  return_value={"offset": 0.0, "error": 0.0}), \
+                mock.patch.object(capture.Stream, "start",
+                                  side_effect=capture.SourceUnavailable("no app")):
+            code, out, err = run_main(capture, ["start", "--dir", self.directory.name,
+                                                "--json"])
+        data = json.loads(out)
+        self.assertEqual((code, err), (capture.EXIT_FAILURE, ""))
+        self.assertFalse(data["ok"])
+        self.assertEqual(data["reason"], "stream-unavailable")
+        self.assertIn("--source screenrecord", data["detail"])
 
 
 class InstallTest(unittest.TestCase):
-    """Whether the app has to be installed before its stream can be had."""
+    """Which APK a stream installs, and how the pin is checked."""
 
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -386,55 +451,60 @@ class InstallTest(unittest.TestCase):
     def fetch(self, digest_ok):
         """Stands in for `gh release download`: writes the two release files."""
         def run(command, **kwargs):
-            apk = "screenstream-0.2.1.apk"
-            with open(os.path.join(self.directory.name, apk), "wb") as handle:
+            target = command[command.index("--dir") + 1]
+            name = "screenstream-%s.apk" % installer.PINNED_VERSION
+            with open(os.path.join(target, name), "wb") as handle:
                 handle.write(b"an apk")
             digest = hashlib.sha256(b"an apk").hexdigest()
             if not digest_ok:
                 digest = "0" * 64
-            with open(os.path.join(self.directory.name, apk + ".sha256"), "w") as handle:
-                handle.write("%s  %s\n" % (digest, apk))
+            with open(os.path.join(target, name + ".sha256"), "w") as handle:
+                handle.write("%s  %s\n" % (digest, name))
             return mock.Mock(returncode=0, stdout="", stderr="")
         return run
 
-    def test_an_installed_app_needs_no_apk(self):
-        found = mock.Mock(returncode=0, stdout="package:/data/app/base.apk")
-        with mock.patch.object(installer, "device_shell", return_value=found):
-            self.assertTrue(installer.installed("S"))
-
-    def test_a_missing_app_is_recognised(self):
-        gone = mock.Mock(returncode=0, stdout="")
-        with mock.patch.object(installer, "device_shell", return_value=gone):
-            self.assertFalse(installer.installed("S"))
-
     def test_a_named_apk_is_used_without_fetching(self):
-        path = os.path.join(self.directory.name, "app.apk")
+        path = os.path.join(self.directory.name, "screenstream-0.5.1.apk")
         with open(path, "wb") as handle:
             handle.write(b"apk")
         with mock.patch.object(installer.subprocess, "run",
                                side_effect=AssertionError("fetched anyway")):
-            self.assertEqual(installer.apk(path), path)
+            pinned = installer.pin(path)
+        self.assertEqual(pinned.path, path)
+        self.assertEqual(pinned.version, installer.PINNED_VERSION)
+        self.assertEqual(pinned.sha256,
+                         hashlib.sha256(b"apk").hexdigest())
 
     def test_a_named_apk_that_is_not_there_is_refused(self):
-        args = mock.Mock(apk=os.path.join(self.directory.name, "absent.apk"))
         with self.assertRaises(installer.SourceUnavailable):
-            installer.apk(args.apk)
+            installer.pin(os.path.join(self.directory.name, "absent.apk"))
+
+    def test_a_named_apk_must_match_a_given_sha(self):
+        path = os.path.join(self.directory.name, "app.apk")
+        with open(path, "wb") as handle:
+            handle.write(b"apk")
+        with self.assertRaisesRegex(installer.SourceUnavailable, "not the"):
+            installer.pin(path, sha256="0" * 64)
 
     def test_the_release_apk_is_checked_against_its_checksum(self):
-        with mock.patch.object(installer.tempfile, "mkdtemp",
+        real = hashlib.sha256(b"an apk").hexdigest()
+        with mock.patch.object(installer, "cache_dir",
                                return_value=self.directory.name), \
+                mock.patch.object(installer, "PINNED_SHA256", real), \
                 mock.patch.object(installer.subprocess, "run",
                                   side_effect=self.fetch(digest_ok=True)):
-            apk = installer.apk()
-        self.assertTrue(apk.endswith("screenstream-0.2.1.apk"))
+            pinned = installer.pin()
+        self.assertTrue(pinned.path.endswith(
+            "screenstream-%s.apk" % installer.PINNED_VERSION))
+        self.assertEqual(pinned.sha256, real)
 
     def test_an_apk_that_does_not_match_is_refused(self):
-        with mock.patch.object(installer.tempfile, "mkdtemp",
+        with mock.patch.object(installer, "cache_dir",
                                return_value=self.directory.name), \
                 mock.patch.object(installer.subprocess, "run",
                                   side_effect=self.fetch(digest_ok=False)):
             with self.assertRaises(installer.SourceUnavailable):
-                installer.apk()
+                installer.pin()
 
 
 if __name__ == "__main__":

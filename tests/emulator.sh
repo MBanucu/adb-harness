@@ -70,6 +70,11 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
 fi
 
 export ANDROID_SERIAL="$SERIAL"
+# `capture` fetches the pinned screenstream release with gh on a machine that has
+# never had the app. On Actions the token is the workflow's, read-only.
+if [ -n "${GITHUB_TOKEN:-}" ]; then
+    export GH_TOKEN="${GH_TOKEN:-$GITHUB_TOKEN}"
+fi
 {
     adb -s "$SERIAL" shell getprop ro.build.version.sdk
     adb -s "$SERIAL" shell getprop ro.product.cpu.abi
@@ -94,28 +99,36 @@ case "$watch_status" in
     *) die "adb-watch --status exited $watch_status" ;;
 esac
 
-"$VENV/bin/capture" start --source screenrecord --dir "$OUT" --serial "$SERIAL" \
-    --json > "$OUT/capture-start.json"
-
-# Make the screen move after the recorder is running. HOME settles a locked or
-# unknown screen, the notification shade is a large visible change, and BACK
-# closes it again.
+# --- the stream is the only success path -------------------------------------
+#
+# Start the pinned app, record the MP4 and the UI stream, and prove that no
+# screenrecord process exists while it runs. The screen changes afterwards so
+# the encoder has more than the first frame to write.
+STREAM_DIR="$OUT/stream"
 adb -s "$SERIAL" shell input keyevent KEYCODE_WAKEUP
 adb -s "$SERIAL" shell wm dismiss-keyguard
 adb -s "$SERIAL" shell input keyevent KEYCODE_HOME
 sleep 1
+"$VENV/bin/capture" start --ui --dir "$STREAM_DIR" --serial "$SERIAL" \
+    --json > "$OUT/capture-stream-start.json"
+
+if adb -s "$SERIAL" shell pidof screenrecord > "$OUT/screenrecord-during-stream.txt" 2>&1; then
+    die "screenrecord ran during a stream capture"
+fi
+
 adb -s "$SERIAL" shell input swipe 540 0 540 1000 300
 sleep 1
 adb -s "$SERIAL" shell input keyevent KEYCODE_BACK
 sleep 1
-"$VENV/bin/capture" event emulator:visible-change --dir "$OUT" --serial "$SERIAL"
+"$VENV/bin/capture" event emulator:visible-change --dir "$STREAM_DIR" --serial "$SERIAL"
+"$VENV/bin/capture" tap 540 1200 --dir "$STREAM_DIR" --serial "$SERIAL" \
+    --json > "$OUT/capture-tap.json"
 sleep 1
-"$VENV/bin/capture" stop --dir "$OUT" --serial "$SERIAL" | tee "$OUT/capture-stop.txt"
+"$VENV/bin/capture" snapshot --dir "$STREAM_DIR" --serial "$SERIAL" \
+    --json > "$OUT/capture-snapshot.json"
+"$VENV/bin/capture" stop --dir "$STREAM_DIR" --serial "$SERIAL" \
+    | tee "$OUT/capture-stream-stop.txt"
 
-# Load the command JSON and the sidecar with the standard library only. The
-# MP4 must exist, be non-empty, carry per-frame metadata, and map the event to
-# one of those frames. ffprobe and ffmpeg add checks when they are installed;
-# they are never a prerequisite for the base path.
 "$VENV/bin/python" - "$OUT" "$SERIAL" <<'PY'
 import json
 import os
@@ -124,14 +137,15 @@ import subprocess
 import sys
 
 out, serial = sys.argv[1], sys.argv[2]
+stream = os.path.join(out, "stream")
 
 
-def load(name):
-    with open(os.path.join(out, name)) as handle:
+def load(path):
+    with open(path) as handle:
         return json.load(handle)
 
 
-connect = load("adb-connect.json")
+connect = load(os.path.join(out, "adb-connect.json"))
 if connect.get("ok") is not True:
     raise SystemExit("adb-connect did not report ok: %r" % connect)
 if connect.get("source") != "attached":
@@ -141,19 +155,25 @@ if connect.get("serial") != serial:
     raise SystemExit("adb-connect serial is %r, expected %r"
                      % (connect.get("serial"), serial))
 
-watch = load("adb-watch.json")
+watch = load(os.path.join(out, "adb-watch.json"))
 if serial not in (watch.get("devices") or []):
     raise SystemExit("adb-watch --status did not list %s: %r" % (serial, watch))
 
-start = load("capture-start.json")
-if start.get("recording") is not True or start.get("source") != "screenrecord":
-    raise SystemExit("capture start did not begin a screenrecord: %r" % start)
+start = load(os.path.join(out, "capture-stream-start.json"))
+if start.get("recording") is not True or start.get("source") != "stream":
+    raise SystemExit("capture start did not begin the screenstream stream: %r"
+                     % start)
 if start.get("serial") != serial:
     raise SystemExit("capture start serial is %r, expected %r"
                      % (start.get("serial"), serial))
+pin = start.get("screenstream") or {}
+if not pin.get("version") or len(pin.get("sha256") or "") != 64:
+    raise SystemExit("capture start did not name the screenstream pin: %r" % start)
+if pin.get("ui") is not True:
+    raise SystemExit("capture start did not enable the UI stream: %r" % start)
 
-sidecar = load("recording.json")
-video = os.path.join(out, sidecar.get("recording") or "recording.mp4")
+sidecar = load(os.path.join(stream, "recording.json"))
+video = os.path.join(stream, sidecar.get("recording") or "screen.mp4")
 if not os.path.isfile(video):
     raise SystemExit("no recording at %s" % video)
 size = os.path.getsize(video)
@@ -162,9 +182,16 @@ if size <= 0:
 if sidecar.get("size") != size:
     raise SystemExit("sidecar size %r does not match file size %d"
                      % (sidecar.get("size"), size))
-if sidecar.get("source") != "screenrecord":
-    raise SystemExit("sidecar source is %r, not screenrecord"
-                     % sidecar.get("source"))
+if sidecar.get("source") != "stream":
+    raise SystemExit("sidecar source is %r, not stream" % sidecar.get("source"))
+if sidecar.get("degraded"):
+    raise SystemExit("stream recording is degraded: %r" % sidecar.get("why"))
+pin = sidecar.get("screenstream") or {}
+if pin.get("version") != (start.get("screenstream") or {}).get("version") \
+        or pin.get("sha256") != (start.get("screenstream") or {}).get("sha256"):
+    raise SystemExit("sidecar pin %r does not match start %r" % (pin, start))
+if pin.get("ui") is not True:
+    raise SystemExit("sidecar does not record the UI stream: %r" % pin)
 
 frames = sidecar.get("frames") or []
 if not frames:
@@ -178,8 +205,13 @@ index = event.get("frame")
 if not isinstance(index, int) or not 0 <= index < len(frames):
     raise SystemExit("event frame %r is not an index into %d frame(s)"
                      % (index, len(frames)))
-if event.get("timed") not in ("host", "device"):
-    raise SystemExit("event was not timed: %r" % event)
+if event.get("timed") != "device":
+    raise SystemExit("the UI event was not anchored to the device clock: %r" % event)
+
+for name in ("run.json", "screen.frames.csv", "index.csv", "events.ndjson",
+             "actions.jsonl", "latest.json"):
+    if not os.path.isfile(os.path.join(stream, name)):
+        raise SystemExit("the UI run did not write %s" % name)
 
 ffprobe = shutil.which("ffprobe")
 if ffprobe:
@@ -208,22 +240,24 @@ else:
 
 report = {
     "serial": serial,
-    "source": connect["source"],
+    "source": sidecar["source"],
+    "version": pin["version"],
+    "sha256": pin["sha256"],
     "recording": os.path.basename(video),
     "size": size,
     "frames": len(frames),
     "event": {"name": event["name"], "frame": index,
-              "video_s": event.get("video_s")},
+              "timed": event["timed"], "video_s": event.get("video_s")},
 }
-with open(os.path.join(out, "report.json"), "w") as handle:
+with open(os.path.join(out, "stream-report.json"), "w") as handle:
     json.dump(report, handle, indent=2)
 
-print("emulator smoke: recording %s (%d bytes), %d frame time(s), event frame %d"
+print("emulator smoke: stream %s (%d bytes), %d frame time(s), event frame %d"
       % (os.path.basename(video), size, len(frames), index))
 PY
 
 if command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1; then
-    "$VENV/bin/capture" frames --dir "$OUT" --serial "$SERIAL" \
+    "$VENV/bin/capture" frames --dir "$STREAM_DIR" --serial "$SERIAL" \
         --event emulator:visible-change --out "$OUT/frames"
     extracted="$(find "$OUT/frames" -type f -name '*.png' -size +0c | wc -l)"
     [ "$extracted" -gt 0 ] || die "capture frames wrote no non-empty PNG"
@@ -231,5 +265,92 @@ if command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1; then
 else
     echo "emulator smoke: ffmpeg/ffprobe not installed; frame extraction skipped"
 fi
+
+# --- auto does not silently land on screenrecord -----------------------------
+#
+# A named APK that is not there is the cheapest way to make the stream fail on
+# an emulator that already has the app. The command must exit non-zero, name
+# `stream-unavailable`, leave no sidecar, and start no screenrecord process.
+set +e
+CAPTURE_APK="$OUT/absent.apk" "$VENV/bin/capture" start \
+    --dir "$OUT/refused" --serial "$SERIAL" --json \
+    > "$OUT/capture-refused.json" 2> "$OUT/capture-refused.err"
+refused=$?
+set -e
+[ "$refused" -ne 0 ] || die "a stream failure exited 0"
+"$VENV/bin/python" - "$OUT" <<'PY'
+import json
+import os
+import sys
+
+out = sys.argv[1]
+with open(os.path.join(out, "capture-refused.json")) as handle:
+    data = json.load(handle)
+if data.get("ok") is not False:
+    raise SystemExit("a stream failure did not report ok=false: %r" % data)
+if data.get("reason") != "stream-unavailable":
+    raise SystemExit("a stream failure reason is %r, not stream-unavailable"
+                     % data.get("reason"))
+if os.path.exists(os.path.join(out, "refused", "recording.json")):
+    raise SystemExit("a failed stream left a recording sidecar")
+PY
+if adb -s "$SERIAL" shell pidof screenrecord > "$OUT/screenrecord-after-refused.txt" 2>&1; then
+    die "auto fell back to screenrecord"
+fi
+echo "emulator smoke: auto refused the missing stream"
+
+# --- the explicit rescue is still a recording --------------------------------
+RESCUE_DIR="$OUT/rescue"
+"$VENV/bin/capture" start --source screenrecord --dir "$RESCUE_DIR" \
+    --serial "$SERIAL" --json > "$OUT/capture-rescue-start.json"
+adb -s "$SERIAL" shell input keyevent KEYCODE_HOME
+sleep 1
+adb -s "$SERIAL" shell input swipe 540 0 540 1000 300
+sleep 1
+adb -s "$SERIAL" shell input keyevent KEYCODE_BACK
+sleep 1
+"$VENV/bin/capture" event emulator:visible-change --dir "$RESCUE_DIR" \
+    --serial "$SERIAL"
+sleep 1
+"$VENV/bin/capture" stop --dir "$RESCUE_DIR" --serial "$SERIAL" \
+    | tee "$OUT/capture-rescue-stop.txt"
+
+"$VENV/bin/python" - "$OUT" <<'PY'
+import json
+import os
+import sys
+
+out = sys.argv[1]
+rescue = os.path.join(out, "rescue")
+
+
+def load(name):
+    with open(os.path.join(out, name)) as handle:
+        return json.load(handle)
+
+
+start = load("capture-rescue-start.json")
+if start.get("recording") is not True or start.get("source") != "screenrecord":
+    raise SystemExit("the explicit rescue did not start screenrecord: %r" % start)
+if start.get("screenstream") is not None:
+    raise SystemExit("the rescue claimed a screenstream pin: %r" % start)
+
+sidecar = load(os.path.join("rescue", "recording.json"))
+video = os.path.join(rescue, sidecar.get("recording") or "recording.mp4")
+if not os.path.isfile(video) or os.path.getsize(video) <= 0:
+    raise SystemExit("the rescue wrote no recording")
+if sidecar.get("source") != "screenrecord":
+    raise SystemExit("the rescue source is %r" % sidecar.get("source"))
+if sidecar.get("screenstream") is not None:
+    raise SystemExit("the rescue claimed a screenstream block: %r"
+                     % sidecar.get("screenstream"))
+if "explicit --source screenrecord" not in (sidecar.get("why") or ""):
+    raise SystemExit("the rescue sidecar does not say why: %r"
+                     % sidecar.get("why"))
+if not sidecar.get("frames"):
+    raise SystemExit("the rescue has no per-frame metadata")
+print("emulator smoke: rescue source=%s, why=%s"
+      % (sidecar["source"], sidecar.get("why")))
+PY
 
 echo "emulator smoke: ok"
