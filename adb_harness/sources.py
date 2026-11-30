@@ -30,6 +30,7 @@ REMOTE = "/data/local/tmp/suite-capture.mp4"
 #: processes that make one capture. `run.json` is how `event`, `tap` and `stop`
 #: find the run `start` began.
 RUN_STATE = "run.json"
+CAPTURE_STATE = "capture.json"
 STREAM_RECORDING = "screen.mp4"
 STREAM_TIMELINE = "screen.frames.csv"
 
@@ -144,6 +145,15 @@ def _adb_prefix():
     return os.environ.get("ADB", "adb")
 
 
+def _capture_serial(directory):
+    """The serial `start` wrote into capture.json, or None when it is absent."""
+    try:
+        with open(os.path.join(directory, CAPTURE_STATE)) as handle:
+            return json.load(handle).get("serial") or None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 def _adopt(directory, serial=""):
     """The `Run` a previous `capture start` began, rehydrated from its run.json.
 
@@ -153,6 +163,7 @@ def _adopt(directory, serial=""):
     lifecycle in the helper instead of copying it here. The private fields are
     the helper's own bookkeeping and the pin is exact (0.5.1).
     """
+    # Private-field adoption is a pin constraint: screenstream#116 tracks a public resume API.
     path = os.path.join(directory, RUN_STATE)
     if not os.path.isfile(path):
         raise SourceUnavailable(
@@ -167,6 +178,7 @@ def _adopt(directory, serial=""):
     if not isinstance(document, dict):
         raise SourceUnavailable(
             "the screenstream run.json in %s is not an object" % directory)
+    serial = serial or document.get("serial") or _capture_serial(directory)
     Run, _ = run_class()
     run = Run(
         out=os.path.abspath(directory),

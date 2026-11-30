@@ -106,6 +106,8 @@ SIDECAR = "recording.json"
 SCHEMA_START = "capture-start"
 SCHEMA_RECORDING = "capture-recording"
 SCHEMA_ACTION = "capture-action"
+SCHEMA_EVENT = "capture-event"
+SCHEMA_STOP = "capture-stop"
 VERSION = "capture %s" % __version__
 
 
@@ -147,6 +149,7 @@ def append_event(directory, name, data=None):
         record["data"] = {str(key): str(value) for key, value in data.items()}
     with open(os.path.join(directory, EVENTS), "a") as handle:
         handle.write(json.dumps(record) + "\n")
+    return record
 
 
 def record_event(directory, name, data=None, serial="", ui=None):
@@ -172,7 +175,7 @@ def record_event(directory, name, data=None, serial="", ui=None):
             # One control call that did not answer: the host time is still a
             # moment, and the sidecar will say it was timed that way.
             pass
-    append_event(directory, name, data)
+    return append_event(directory, name, data)
 
 
 @dataclass(frozen=True)
@@ -473,17 +476,39 @@ def cmd_start(args):
     return 0
 
 
+def event_device_ns(record):
+    """The marker time in an event record as an int, or None when it has none."""
+    raw = (record.get("data") or {}).get("device_ns")
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return raw
+
+
 def cmd_event(args):
     directory = args.dir
-    if not os.path.isdir(directory):
-        return 0
-    if not os.path.isfile(os.path.join(directory, STATE)):
+    name = args.name
+    if not os.path.isdir(directory) or not os.path.isfile(
+            os.path.join(directory, STATE)):
+        # Before start this is a no-op; --json still gets one object so a
+        # scripted caller can see that nothing was written.
+        if wants_json(args):
+            emit(SCHEMA_EVENT, ok=True, recorded=False, name=name,
+                 device_ns=None, events=None)
         return 0
     data = {}
     for pair in args.data or []:
         key, _, value = pair.partition("=")
         data[key.strip()] = value.strip()
-    record_event(directory, args.name, data, serial=getattr(args, "serial", ""))
+    record = record_event(directory, name, data,
+                          serial=getattr(args, "serial", ""))
+    if wants_json(args):
+        emit(SCHEMA_EVENT, ok=True, recorded=True, name=name,
+             device_ns=event_device_ns(record),
+             events=os.path.join(directory, EVENTS),
+             host=record.get("host"))
     return 0
 
 
@@ -603,16 +628,31 @@ def cmd_snapshot(args):
 
 def cmd_stop(args):
     session = Session(dir=args.dir, serial=getattr(args, "serial", ""),
-                      on_note=print)
+                      on_note=None if wants_json(args) else print)
     try:
         recording = session.stop()
     except NoAdb as why:
-        print("capture: %s" % why, file=sys.stderr)
-        return EXIT_PREREQUISITE
+        return fail(args, SCHEMA_STOP, "no-adb", "capture: %s" % why,
+                    EXIT_PREREQUISITE)
     except CaptureFailed as why:
-        print("capture: %s" % why, file=sys.stderr)
-        return EXIT_FAILURE
-    print_summary(args.dir, recording.data)
+        return fail(args, SCHEMA_STOP, "stop-failed", "capture: %s" % why,
+                    EXIT_FAILURE)
+    sidecar = recording.data
+    if wants_json(args):
+        events = sidecar.get("events") or []
+        emit(SCHEMA_STOP, ok=True, dir=args.dir,
+             source=sidecar.get("source"),
+             recording=sidecar.get("recording"),
+             size=sidecar.get("size"),
+             duration=sidecar.get("duration"),
+             frames=len(sidecar.get("frames") or ()),
+             events=len(events),
+             mapped_events=sum(1 for event in events if "frame" in event),
+             degraded=bool(sidecar.get("degraded")),
+             why=sidecar.get("why"),
+             sync=sidecar.get("sync"))
+    else:
+        print_summary(args.dir, sidecar)
     return 0
 
 
@@ -866,6 +906,8 @@ def build_parser():
                                                    "unless --ui is recording"))
     event.add_argument("name")
     event.add_argument("--data", action="append", metavar="KEY=VALUE")
+    event.add_argument("--json", action="store_true",
+                       help="print the event that was written as one JSON object")
     event.set_defaults(run=cmd_event)
 
     tap = with_dir(sub.add_parser("tap", help="tap a point, id or text"))
@@ -918,6 +960,8 @@ def build_parser():
     snap.set_defaults(run=cmd_snapshot)
 
     stop = with_dir(sub.add_parser("stop", help="stop, pull, and map the events to frames"))
+    stop.add_argument("--json", action="store_true",
+                      help="print the recording summary as one JSON object")
     stop.set_defaults(run=cmd_stop)
 
     show = with_dir(sub.add_parser("show", help="the mapped events of a recording"))

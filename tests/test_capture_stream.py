@@ -282,6 +282,46 @@ class StreamCaptureTest(unittest.TestCase):
         with open(os.path.join(self.dir, "run.json")) as handle:
             self.assertEqual(json.load(handle)["state"], "stopped")
 
+    def test_event_json_says_what_was_written(self):
+        self.start("--ui")
+        code, out, err = run_main(
+            capture, ["event", "--dir", self.dir, "check:diag", "--json"])
+        event = json.loads(out)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(event["schema"], "capture-event")
+        self.assertTrue(event["ok"])
+        self.assertTrue(event["recorded"])
+        self.assertEqual(event["name"], "check:diag")
+        self.assertEqual(event["device_ns"], BASE + 1_000_000_000)
+        self.assertEqual(event["events"], os.path.join(self.dir, capture.EVENTS))
+
+    def test_event_json_before_start_is_an_honest_no_op(self):
+        code, out, err = run_main(
+            capture, ["event", "--dir", self.dir, "early", "--json"])
+        event = json.loads(out)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(event["schema"], "capture-event")
+        self.assertFalse(event["recorded"])
+        self.assertIsNone(event["device_ns"])
+        self.assertFalse(os.path.exists(os.path.join(self.dir, capture.EVENTS)))
+
+    def test_stop_json_summarises_what_the_prose_would(self):
+        self.start("--ui")
+        run_main(capture, ["event", "--dir", self.dir, "check:diag"])
+        code, out, err = run_main(capture, ["stop", "--dir", self.dir, "--json"])
+        stopped = json.loads(out)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(stopped["schema"], "capture-stop")
+        self.assertTrue(stopped["ok"])
+        self.assertEqual(stopped["source"], "stream")
+        self.assertEqual(stopped["recording"], "screen.mp4")
+        self.assertEqual(stopped["frames"], 3)
+        self.assertGreaterEqual(stopped["events"], 2)
+        self.assertGreaterEqual(stopped["mapped_events"], 2)
+        self.assertFalse(stopped["degraded"])
+        self.assertEqual(stopped["sync"]["base_ns"], BASE)
+        self.assertTrue(os.path.isfile(os.path.join(self.dir, capture.SIDECAR)))
+
     def test_wait_builds_the_capture_apps_grammar(self):
         self.start("--ui")
         code, out, _ = run_main(
@@ -307,6 +347,64 @@ class StreamCaptureTest(unittest.TestCase):
         self.assertEqual(json.loads(out)["reason"], "ui-needs-stream")
         stream.assert_not_called()
         screenrecord.assert_not_called()
+
+
+class AdoptSerialTest(unittest.TestCase):
+    """A later command keeps using the device `start` recorded."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.dir = self.directory.name
+        patch = mock.patch.object(sources, "run_class",
+                                  return_value=(FakeRun, FakeRunError))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def write_run(self, **fields):
+        document = {
+            "source": "screenstream",
+            "version": "0.5.1",
+            "apk": "/tmp/screenstream-0.5.1.apk",
+            "apk_sha256": FakeRun.sha,
+            "serial": "XPLO2EEA0001541",
+            "state": "running",
+            "record": True,
+            "ui_record": True,
+            "recording_from_ns": BASE,
+        }
+        document.update(fields)
+        with open(os.path.join(self.dir, "run.json"), "w") as handle:
+            json.dump(document, handle)
+        return document
+
+    def test_no_serial_argument_adopts_the_runs_serial(self):
+        self.write_run()
+        adopted = sources._adopt(self.dir)
+        self.assertEqual(adopted.serial, "XPLO2EEA0001541")
+
+    def test_no_serial_argument_falls_back_to_capture_json(self):
+        self.write_run(serial=None)
+        with open(os.path.join(self.dir, capture.STATE), "w") as handle:
+            json.dump({"serial": "XPLO2EEA0001541"}, handle)
+        adopted = sources._adopt(self.dir)
+        self.assertEqual(adopted.serial, "XPLO2EEA0001541")
+
+    def test_an_explicit_serial_still_wins(self):
+        self.write_run()
+        adopted = sources._adopt(self.dir, "emulator-5554")
+        self.assertEqual(adopted.serial, "emulator-5554")
+
+
+class ParserTest(unittest.TestCase):
+    """The two verbs scripted callers asked to have a structured reply."""
+
+    def test_event_and_stop_accept_json_after_or_before_the_name(self):
+        parser = capture.build_parser()
+        for argv in (["event", "check:diag", "--json"],
+                     ["event", "--json", "check:diag"],
+                     ["stop", "--json"]):
+            self.assertTrue(parser.parse_args(argv).json, argv)
 
 
 class StreamFailureTest(unittest.TestCase):
