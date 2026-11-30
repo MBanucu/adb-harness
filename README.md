@@ -1,5 +1,7 @@
 # adb-harness
 
+![The phone's screen at a marked moment, above the run's own record: capture show mapping pixel:login:pass to frame 27 at 8.009 s and capture frames writing out/frames/008.009s-pixel-login-pass.png](docs/images/capture-run.png)
+
 Three commands for driving one phone over `adb` from a shell: find it when its
 wireless-debugging port changes, keep it connected, and record the screen so a
 moment in a run can be looked at afterwards.
