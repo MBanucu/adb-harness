@@ -293,6 +293,15 @@ push and installs the wheel and the sdist in a fresh virtualenv, because tests
 against the checkout cannot see a wheel with the wrong entry points or a missing
 `watch.sh`.
 
+## Contributing
+
+`main` is protected by the `main: pull requests only` ruleset: every change
+lands through a pull request, deletions and force-pushes are refused, and the
+four `ci` checks (`check (3.10)`, `check (3.12)`, `check (3.13)`, `package`)
+must be green. There are no required approvals and no bypass actors, so the
+maintainer can still self-merge a green pull request. `attached-emulator smoke`
+runs on push or by hand only and is deliberately not required.
+
 ## Releasing
 
 ```sh
