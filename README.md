@@ -56,8 +56,9 @@ capture-app script (selectors, waits, taps) and `snapshot(format)` writes one
 snapshot into the run directory; both need `ui=True` and go through the live
 run the session started.
 `stop()` returns a `Recording`: `video` and `sidecar` are paths, `events` is the
-mapped list, `data` is the sidecar dict, and `frame_for(name)` is the first
-mapped event of that name (`frames_for` keeps every moment of a repeated name).
+mapped list, `data` is the sidecar dict, `frame_for(name)` is the first mapped
+event of that name (`frames_for` keeps every moment of a repeated name), and
+`frame(name, out="")` extracts that moment's PNG with ffmpeg.
 Stop raises `CaptureFailed` instead of exiting. ffmpeg is only needed by
 `capture frames`, not by recording or mapping. `source="auto"` and
 `source="stream"` both require screenstream; `source="screenrecord"` is the
