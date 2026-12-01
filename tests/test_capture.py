@@ -359,8 +359,8 @@ class StrategyTest(unittest.TestCase):
                   if stream_says is not None
                   else mock.patch.object(
                       capture.Stream, "start",
-                      return_value={"why": "screenstream 0.5.1 stream (auto)",
-                                    "screenstream": {"version": "0.5.1",
+                      return_value={"why": "screenstream 0.6.2 stream (auto)",
+                                    "screenstream": {"version": "0.6.2",
                                                      "sha256": "a" * 64,
                                                      "ui": ui},
                                     "recording_from_ns": 51_000_000_000}))
@@ -387,7 +387,7 @@ class StrategyTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(state["source"], "stream")
         self.assertEqual(state["requested"], "auto")
-        self.assertEqual(state["screenstream"]["version"], "0.5.1")
+        self.assertEqual(state["screenstream"]["version"], "0.6.2")
         self.assertEqual(state["recording_from_ns"], 51_000_000_000)
         self.assertNotIn("reader_pid", state)
         stream_start.assert_called_once()
@@ -464,7 +464,7 @@ class InstallTest(unittest.TestCase):
         return run
 
     def test_a_named_apk_is_used_without_fetching(self):
-        path = os.path.join(self.directory.name, "screenstream-0.5.1.apk")
+        path = os.path.join(self.directory.name, "screenstream-0.6.2.apk")
         with open(path, "wb") as handle:
             handle.write(b"apk")
         with mock.patch.object(installer.subprocess, "run",

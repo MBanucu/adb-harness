@@ -256,8 +256,8 @@ class CaptureJsonTest(unittest.TestCase):
     def start(self, *argv, stream=None):
         stream = stream or mock.patch.object(
             capture.Stream, "start",
-            return_value={"why": "screenstream 0.5.1 stream (auto)",
-                          "screenstream": {"version": "0.5.1",
+            return_value={"why": "screenstream 0.6.2 stream (auto)",
+                          "screenstream": {"version": "0.6.2",
                                            "sha256": "a" * 64, "ui": False},
                           "recording_from_ns": 51_000_000_000})
         with mock.patch.object(capture.shutil, "which",
@@ -282,7 +282,7 @@ class CaptureJsonTest(unittest.TestCase):
         self.assertTrue(data["recording"])
         self.assertEqual(data["source"], "stream")
         self.assertEqual(data["dir"], self.dir)
-        self.assertEqual(data["screenstream"]["version"], "0.5.1")
+        self.assertEqual(data["screenstream"]["version"], "0.6.2")
         self.assertEqual(data["screenstream"]["sha256"], "a" * 64)
         self.assertFalse(data["screenstream"]["ui"])
         self.assertTrue(os.path.isfile(os.path.join(self.dir, capture.STATE)))

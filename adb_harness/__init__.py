@@ -33,7 +33,7 @@ import importlib
 from .errors import (CaptureFailed, HarnessError, NoAdb, NoMdns,
                      NotConnected, SourceUnavailable)
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 __all__ = [
     "capture",

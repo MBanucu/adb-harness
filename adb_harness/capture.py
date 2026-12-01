@@ -17,10 +17,13 @@ A test suite can skip the shell and keep the recording in process:
 
     from adb_harness import capture
 
-    with capture.Session(dir="out/capture", serial=serial) as run:
+    with capture.Session(dir="out/capture", serial=serial, ui=True) as run:
         run.event("check:diag")       # one append; one control call with ui=True
+        run.mark("check:login")       # one control call, in the helper's run too
+        run.sequence("tap-text Continue", "wait-change 5000")
+        run.snapshot("json")
         frames = run.stop()           # Recording(video, sidecar, events)
-        frame = frames.frame_for("check:diag")
+        frame = frames.frame_for("check:login")
 
 `Session.event` appends a line (`Session(ui=True)` also makes one `ui_marker`
 control call); `Session.stop` stops the recorder, maps the events to frames,
@@ -238,6 +241,7 @@ class Session:
         self.on_note = on_note
         self.state = {}
         self._started = False
+        self._stream_run = None
         self._recording = None
 
     def _note(self, message):
@@ -283,6 +287,9 @@ class Session:
                 raise SourceUnavailable(
                     "%s; the screenstream stream is the only success path "
                     "(pass --source screenrecord for a rescue)" % why) from None
+            # The started Run is the in-process handle for `mark`, `sequence`
+            # and `snapshot`; it is not part of capture.json.
+            self._stream_run = extra.pop("_run", None)
         else:
             try:
                 extra = Screenrecord().start(self, self.serial)
@@ -331,6 +338,53 @@ class Session:
         ui = (self.state.get("screenstream") or {}).get("ui") if self.state else None
         record_event(self.dir, name, data, serial=self.serial, ui=ui)
         return self
+
+    def mark(self, name, note=""):
+        """Puts `name` on the recording's clock, in the helper's run too.
+
+        The helper's `ui_marker` call returns the device time; the mark goes
+        into its `run.json`, and an event with that same `device_ns` is written
+        for `Recording.frame_for(name)`. This is the in-process counterpart of
+        `capture event` with the UI stream on: one control call, no second
+        host/device fit.
+        """
+        run = self._require_ui()
+        try:
+            mark = run.mark(name, note=note)
+        except Exception as failed:  # noqa: BLE001 - the helper's reason is the answer
+            raise CaptureFailed(str(failed)) from None
+        data = {"device_ns": str(mark.device_ns)}
+        if note:
+            data["note"] = note
+        # The mark already made the control call; the event must not make one.
+        append_event(self.dir, name, data)
+        return mark
+
+    def sequence(self, *instructions):
+        """Runs one UI script (selectors, waits, taps) in this recording."""
+        run = self._require_ui()
+        try:
+            return run.sequence(*instructions)
+        except Exception as failed:  # noqa: BLE001
+            raise CaptureFailed(str(failed)) from None
+
+    def snapshot(self, format="json"):
+        """Writes one UI snapshot into the run directory and returns its path."""
+        run = self._require_ui()
+        try:
+            return run.snapshot(format)
+        except Exception as failed:  # noqa: BLE001
+            raise CaptureFailed(str(failed)) from None
+
+    def _require_ui(self):
+        if self._stream_run is None:
+            raise CaptureFailed(
+                "this session has no live screenstream run; start it with "
+                "ui=True, or use the capture tap/sequence/snapshot commands")
+        if not (self.state.get("screenstream") or {}).get("ui"):
+            raise CaptureFailed("the UI stream is off for this recording; "
+                                "start it with ui=True")
+        return self._stream_run
 
     def stop(self, serial=None):
         """Stops, pulls, maps, writes the sidecar, and returns the `Recording`."""
@@ -978,7 +1032,7 @@ def build_parser():
     frames.add_argument("--sidecar", default="")
     frames.set_defaults(run=cmd_frames)
 
-    # Kept as a compatibility verb: the 0.5.1 app records on the device and
+    # Kept as a compatibility verb: the 0.6.2 app records on the device and
     # `stop` pulls its MP4, so `start` no longer runs a subscriber.
     read = with_dir(sub.add_parser(
         "read", help="write a raw stream to recording.mp4 (legacy helper)"))

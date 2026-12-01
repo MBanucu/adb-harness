@@ -46,10 +46,15 @@ and does nothing to adb when the port is already attached. `find` and `connect`
 raise `NoAdb` when adb is missing, `NoMdns` when python-zeroconf is, and
 `NotConnected` when no address answers.
 
-`capture.Session` owns start, event and stop. `event(name, data=None)` appends
-one line, so a hundred moments cost a hundred appends and no adb calls; with
-`ui=True` each event is also one `ui_marker` control call, which is what puts
-it on the recording's own device clock.
+`capture.Session` owns start, event, mark and stop. `event(name, data=None)`
+appends one line, so a hundred moments cost a hundred appends and no adb calls;
+with `ui=True` each event is also one `ui_marker` control call, which is what
+puts it on the recording's own device clock. `mark(name, note="")` is the
+one-call form: the helper keeps the mark in its `run.json`, and the event with
+the same `device_ns` is what `frame_for(name)` resolves. `sequence(...)` runs a
+capture-app script (selectors, waits, taps) and `snapshot(format)` writes one
+snapshot into the run directory; both need `ui=True` and go through the live
+run the session started.
 `stop()` returns a `Recording`: `video` and `sidecar` are paths, `events` is the
 mapped list, `data` is the sidecar dict, and `frame_for(name)` is the first
 mapped event of that name (`frames_for` keeps every moment of a repeated name).
@@ -159,7 +164,7 @@ cannot open the UI stream: `--ui` with it is a usage error. The sidecar records
 (null for a rescue), so a later reader can tell the two apart.
 
 A machine that has never had the app installed does not need a build step: the
-release APK for the pinned `0.5.1` and its `.sha256` are fetched once with `gh
+release APK for the pinned `0.6.2` and its `.sha256` are fetched once with `gh
 release download`, checked against that checksum and a compiled-in SHA-256, and
 cached. `--apk PATH` or `CAPTURE_APK` uses a build from a checkout instead;
 `--apk-version` names its `versionName` and `--apk-sha256` requires an exact
@@ -208,7 +213,7 @@ carries the `detail` adb-connect last said.
 `capture start --json` names the recording that started:
 
 ```json
-{"schema":"capture-start","version":1,"recording":true,"source":"stream","dir":"out/capture","serial":"127.0.0.1:38109","screenstream":{"version":"0.5.1","sha256":"9383...ddba","apk":"~/.cache/adb-harness/screenstream-0.5.1.apk","ui":true}}
+{"schema":"capture-start","version":1,"recording":true,"source":"stream","dir":"out/capture","serial":"127.0.0.1:38109","screenstream":{"version":"0.6.2","sha256":"7e579d9e6e14ba20e5ab898544121322529c95bf87b9eb1f74a2e9064e10f3f7","apk":"~/.cache/adb-harness/screenstream-0.6.2.apk","ui":true}}
 ```
 
 A rescue run has `"source":"screenrecord"` and `"screenstream":null`. A start that
@@ -224,7 +229,7 @@ capture frames --sidecar out/capture/shown.json --event session:typed --out out/
 ```
 
 ```json
-{"schema":"capture-recording","version":1,"recording":"screen.mp4","source":"stream","why":"screenstream 0.5.1 stream (auto)","degraded":false,"screenstream":{"version":"0.5.1","sha256":"9383...ddba","apk":"~/.cache/adb-harness/screenstream-0.5.1.apk","ui":true},"size":1843200,"duration":12.34,"events":[{"name":"session:typed","host":51.02,"data":{"device_ns":"51021000000"},"timed":"device","frame":8,"since_frame_ms":21.0,"video_s":0.264}],"frames":[51000000000,51033000000],"sync":{"clock":"elapsed","unit_ns":1000000000,"frame_count":2,"base_ns":51000000000,"offset":-49.9,"offset_samples":2,"offset_spread_ms":2.1,"round_trip_ms":18.4}}
+{"schema":"capture-recording","version":1,"recording":"screen.mp4","source":"stream","why":"screenstream 0.6.2 stream (auto)","degraded":false,"screenstream":{"version":"0.6.2","sha256":"7e579d9e6e14ba20e5ab898544121322529c95bf87b9eb1f74a2e9064e10f3f7","apk":"~/.cache/adb-harness/screenstream-0.6.2.apk","ui":true},"size":1843200,"duration":12.34,"events":[{"name":"session:typed","host":51.02,"data":{"device_ns":"51021000000"},"timed":"device","frame":8,"since_frame_ms":21.0,"video_s":0.264}],"frames":[51000000000,51033000000],"sync":{"clock":"elapsed","unit_ns":1000000000,"frame_count":2,"base_ns":51000000000,"offset":-49.9,"offset_samples":2,"offset_spread_ms":2.1,"round_trip_ms":18.4}}
 ```
 
 `--quiet` suppresses progress lines for `adb-connect`, `start` and the watcher's
@@ -275,7 +280,7 @@ module:
 | file | module it covers |
 |---|---|
 | `tests/test_capture.py` | `capture.py`'s event-to-frame mapping, over a synthetic MP4 of the shape `screenrecord` writes: an `ftyp`, a `moov` with a metadata track whose one sample is a Winscope payload, and that sample in `mdat`. Checks the frame that was on screen, how long before the event it appeared, the container time it gets, events the device timed itself, events before the first and after the last frame, a container and metadata track that disagree, both magic versions, the elapsed clock winning over the monotonic one, no metadata track, frame times out of order, and a truncated file. Also the source decision and the APK pin. |
-| `tests/test_capture_stream.py` | the stream path without a phone: a fake `screenstream_client.run.Run` writes `run.json`, `start`/`event`/`tap`/`snapshot`/`stop` run as separate processes, an event gets the marker's `device_ns`, the sidecar names `screen.mp4` and the pin, the UI artifacts are kept, a stream failure is `stream-unavailable`, and the explicit `screenrecord` rescue is recorded as such. |
+| `tests/test_capture_stream.py` | the stream path without a phone: a fake `screenstream_client.run.Run` writes `run.json`, `start`/`event`/`tap`/`snapshot`/`stop` run as separate processes, and the in-process `Session` uses the same live run for `mark`/`sequence`/`snapshot`. An event gets the marker's `device_ns`, the sidecar names `screen.mp4` and the pin, the UI artifacts are kept, a stream failure is `stream-unavailable`, and the explicit `screenrecord` rescue is recorded as such. |
 | `tests/test_connect_deviceless.py` | `connect.py`'s `attached`, `adb`, `discover`, `find` and `connect`. The fake adb covers a device table with offline and unauthorised entries, an already-attached device, a named serial, and the `stale-port` and `no-service` JSON reasons. Real `zeroconf.ServiceInfo` objects fed through `discover`'s callback cover the connect service winning over the pairing one, a phone advertising its own loopback address, no service within the timeout, and two advertised phones where the one that answers wins. Those cases skip with the reason when the optional `zeroconf` extra is not installed; the fake-adb cases do not need it. |
 | `tests/test_watch_deviceless.py` | `watch.py`'s `Watcher` and `--status`. Three ticks at a millisecond interval cover one `adb-connect` per tick with no device, a repeated failure whose log line waits ten minutes, a device that appears causing an attached exit, the JSON state-change stream, and status with a live pidfile, no pidfile and a stale one. |
 | `tests/test_capture_lifecycle.py` | `capture.py`'s `Session` order: `stop` with no `start`, two `start`s on one session, an event before `start` (raised by the library, a no-op from the command), `show` with no recording, and a sidecar whose video is missing, each with the documented error or exit code. |
