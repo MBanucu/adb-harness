@@ -301,6 +301,7 @@ class Stream:
             record=True,
             ui_record=ui,
             adb=_adb_prefix(),
+            timeout=getattr(args, "timeout", 20.0),
         )
         try:
             run.start()

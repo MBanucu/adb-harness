@@ -45,7 +45,8 @@ class FakeRun:
     sha = "a" * 64
 
     def __init__(self, *, out, serial=None, apk=None, version="0.6.2",
-                 sha256=None, record=True, ui_record=False, adb=None, **kwargs):
+                 sha256=None, record=True, ui_record=False, adb=None,
+                 timeout=None, **kwargs):
         self.out = Path(out)
         self.serial = serial
         self.apk = apk
@@ -54,6 +55,7 @@ class FakeRun:
         self.record = record
         self.ui_record = ui_record
         self.adb = adb
+        self.timeout = timeout
         self._run = {}
         self._started = False
         self._recording_from_ns = None
@@ -380,8 +382,9 @@ class InProcessSessionTest(unittest.TestCase):
 
     def test_mark_sequence_and_snapshot_use_the_live_run(self):
         session = capture.Session(dir=self.dir, serial="S", source="stream",
-                                  ui=True)
+                                  ui=True, timeout=30.0)
         session.start()
+        self.assertEqual(session._stream_run.timeout, 30.0)
         mark = session.mark("check:diag", note="after login")
         action = session.sequence("tap-text Continue", "wait-change 5000")
         path = session.snapshot("json")
