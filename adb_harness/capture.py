@@ -253,7 +253,7 @@ class Session:
 
     def __init__(self, dir="out/capture", serial="", *, source="auto", size="",
                  bit_rate="6M", apk="", apk_version="", apk_sha256="", ui=False,
-                 on_note=None):
+                 timeout=20.0, on_note=None):
         self.dir = dir
         self.serial = serial
         self.source = source
@@ -263,6 +263,7 @@ class Session:
         self.apk_version = apk_version
         self.apk_sha256 = apk_sha256
         self.ui = ui
+        self.timeout = timeout
         self.on_note = on_note
         self.state = {}
         self._started = False
