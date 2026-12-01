@@ -208,6 +208,31 @@ class Recording:
         return tuple(event for event in self.events
                      if event.get("name") == name and "frame" in event)
 
+    def frame(self, name, out=""):
+        """Extracts the picture at the first event called `name`.
+
+        The sidecar maps the event to `video_s`; ffmpeg seeks just before it and
+        writes one frame. `out` names the PNG, defaulting to
+        `<sidecar dir>/frames/<video_s>s-<slug>.png`. Needs ffmpeg, and raises
+        `CaptureFailed` when the name is not mapped or ffmpeg cannot write it.
+        """
+        event = self.frame_for(name)
+        if event is None or "video_s" not in event:
+            raise CaptureFailed("no mapped event named %r" % name)
+        if shutil.which("ffmpeg") is None:
+            raise CaptureFailed("ffmpeg is not in PATH; it extracts the frame")
+        if not out:
+            slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(name)).strip("-")
+            out = os.path.join(os.path.dirname(self.sidecar), "frames",
+                               "%07.3fs-%s.png" % (event["video_s"], slug))
+        os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+        result = subprocess.run(frame_command(self.video, event["video_s"], out),
+                                capture_output=True, text=True)
+        if result.returncode != 0:
+            raise CaptureFailed("ffmpeg failed at %.3fs: %s"
+                                % (event["video_s"], result.stderr.strip()))
+        return out
+
 
 class Session:
     """One recording, owned from start to stop.

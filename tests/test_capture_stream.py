@@ -404,6 +404,33 @@ class InProcessSessionTest(unittest.TestCase):
                          "tap-text Continue; wait-change 5000")
         self.assertEqual(document["state"], "stopped")
 
+    def test_a_finished_recording_extracts_a_marked_frame(self):
+        session = capture.Session(dir=self.dir, serial="S", source="stream",
+                                  ui=True)
+        session.start()
+        session.mark("check:diag")
+        recording = session.stop()
+        with mock.patch.object(capture.shutil, "which",
+                               return_value="/usr/bin/ffmpeg"), \
+                mock.patch.object(capture.subprocess, "run",
+                                  return_value=mock.Mock(returncode=0,
+                                                         stderr="")) as ffmpeg:
+            path = recording.frame("check:diag")
+        self.assertEqual(path, os.path.join(self.dir, "frames",
+                                            "001.000s-check-diag.png"))
+        command = ffmpeg.call_args[0][0]
+        self.assertEqual(command[command.index("-ss") + 1], "0.999000")
+        self.assertEqual(command[-1], path)
+        with mock.patch.object(capture.shutil, "which", return_value=None):
+            with self.assertRaises(capture.CaptureFailed):
+                recording.frame("check:diag")
+
+    def test_a_recording_refuses_a_name_it_did_not_map(self):
+        recording = capture.Recording(video="/tmp/none.mp4",
+                                      sidecar="/tmp/recording.json")
+        with self.assertRaises(capture.CaptureFailed):
+            recording.frame("check:absent")
+
     def test_the_ui_calls_refuse_a_run_without_the_ui_stream(self):
         session = capture.Session(dir=self.dir, serial="S", source="stream")
         session.start()
