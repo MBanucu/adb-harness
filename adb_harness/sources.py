@@ -161,7 +161,7 @@ def _adopt(directory, serial=""):
     three processes. The helper's document already holds everything `mark`,
     `tap` and `stop` need, so adopting it is the smallest seam that keeps the
     lifecycle in the helper instead of copying it here. The private fields are
-    the helper's own bookkeeping and the pin is exact (0.5.1).
+    the helper's own bookkeeping and the pin is exact (0.6.2).
     """
     # Private-field adoption is a pin constraint: screenstream#116 tracks a public resume API.
     path = os.path.join(directory, RUN_STATE)
@@ -318,10 +318,15 @@ class Stream:
                              "apk": pinned.path,
                              "ui": ui},
             "recording_from_ns": run.recording_from_ns,
+            # A private hand-off to `Session.start`: the live helper for
+            # `mark`/`sequence`/`snapshot`. It must never reach capture.json.
+            "_run": run,
         }
 
     def stop(self, args, state, serial):
-        run = _adopt(args.dir, serial)
+        # In-process, the session already owns the live Run; a separate
+        # `capture stop` process adopts it from run.json.
+        run = getattr(args, "_stream_run", None) or _adopt(args.dir, serial)
         stop_error = ""
         try:
             # The helper restores the app-op and the accessibility settings even
@@ -385,7 +390,7 @@ STRATEGIES = {"screenrecord": Screenrecord, "stream": Stream}
 def cmd_read(args):
     """The legacy raw-frame subscriber: kept so an old invocation still works.
 
-    The 0.5.1 app records on the device and `stop` pulls the file, so `start`
+    The 0.6.2 app records on the device and `stop` pulls the file, so `start`
     does not run this. It still writes what a local raw stream sends to
     `recording.mp4` for a caller that runs it by hand.
     """

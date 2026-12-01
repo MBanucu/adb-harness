@@ -152,8 +152,8 @@ class CaptureLibraryTest(unittest.TestCase):
                                   return_value=[0.0, 0.033]), \
                 mock.patch.object(capture.Stream, "start",
                                   return_value={
-                                      "why": "screenstream 0.5.1 stream (auto)",
-                                      "screenstream": {"version": "0.5.1",
+                                      "why": "screenstream 0.6.2 stream (auto)",
+                                      "screenstream": {"version": "0.6.2",
                                                        "sha256": "a" * 64,
                                                        "ui": False},
                                       "recording_from_ns": 51_000_000_000}), \
@@ -193,8 +193,8 @@ class CaptureLibraryTest(unittest.TestCase):
                                   return_value=[0.0, 0.033]), \
                 mock.patch.object(capture.Stream, "start",
                                   return_value={
-                                      "why": "screenstream 0.5.1 stream (auto)",
-                                      "screenstream": {"version": "0.5.1",
+                                      "why": "screenstream 0.6.2 stream (auto)",
+                                      "screenstream": {"version": "0.6.2",
                                                        "sha256": "a" * 64,
                                                        "ui": False},
                                       "recording_from_ns": 51_000_000_000}), \
@@ -232,8 +232,8 @@ class CaptureLibraryTest(unittest.TestCase):
                                   return_value=[0.0, 0.033]), \
                 mock.patch.object(capture.Stream, "start",
                                   return_value={
-                                      "why": "screenstream 0.5.1 stream (auto)",
-                                      "screenstream": {"version": "0.5.1",
+                                      "why": "screenstream 0.6.2 stream (auto)",
+                                      "screenstream": {"version": "0.6.2",
                                                        "sha256": "a" * 64,
                                                        "ui": False},
                                       "recording_from_ns": 51_000_000_000}), \
@@ -278,8 +278,8 @@ class CaptureSerialTest(unittest.TestCase):
                 mock.patch.object(capture, "host_clock", return_value=1.0), \
                 mock.patch.object(capture.Stream, "start",
                                   return_value={
-                                      "why": "screenstream 0.5.1 stream (auto)",
-                                      "screenstream": {"version": "0.5.1",
+                                      "why": "screenstream 0.6.2 stream (auto)",
+                                      "screenstream": {"version": "0.6.2",
                                                        "sha256": "a" * 64,
                                                        "ui": False},
                                       "recording_from_ns": 51_000_000_000}):

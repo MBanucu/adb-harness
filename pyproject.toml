@@ -26,7 +26,7 @@ classifiers = [
 # capture records through screenstream's run helper. The client is stdlib-only,
 # and this is the version whose `Run` and `content call` surface capture adopts;
 # the APK it installs is pinned separately in adb_harness/app.py.
-dependencies = ["screenstream-client==0.5.1"]
+dependencies = ["screenstream-client==0.6.2"]
 
 [project.optional-dependencies]
 # python-zeroconf is only for adb-connect's mDNS lookup; capture and adb-watch

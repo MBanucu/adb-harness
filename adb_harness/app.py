@@ -24,8 +24,8 @@ RELEASE_REPO = "MBanucu/screenstream"
 #: The app this package records with. A different file is a different program:
 #: `screenstream_client.run.Run` checks the file's SHA before installing it, and
 #: the installed `versionName` after, so the pin is what a run actually ran.
-PINNED_VERSION = "0.5.1"
-PINNED_SHA256 = "93839572e162f6081d6440333793b26576bb2f513bf45bc338583fd4c3efddba"
+PINNED_VERSION = "0.6.2"
+PINNED_SHA256 = "7e579d9e6e14ba20e5ab898544121322529c95bf87b9eb1f74a2e9064e10f3f7"
 
 
 @dataclass(frozen=True)

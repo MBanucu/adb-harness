@@ -44,7 +44,7 @@ class FakeRun:
 
     sha = "a" * 64
 
-    def __init__(self, *, out, serial=None, apk=None, version="0.5.1",
+    def __init__(self, *, out, serial=None, apk=None, version="0.6.2",
                  sha256=None, record=True, ui_record=False, adb=None, **kwargs):
         self.out = Path(out)
         self.serial = serial
@@ -208,7 +208,7 @@ class StreamCaptureTest(unittest.TestCase):
             mock.patch.object(
                 sources.app, "pin",
                 return_value=types.SimpleNamespace(
-                    path="/tmp/screenstream-0.5.1.apk", version="0.5.1",
+                    path="/tmp/screenstream-0.6.2.apk", version="0.6.2",
                     sha256=FakeRun.sha)),
         )
         for patch in patches:
@@ -228,13 +228,13 @@ class StreamCaptureTest(unittest.TestCase):
         started = json.loads(out)
         self.assertEqual(started["source"], "stream")
         pin = started["screenstream"]
-        self.assertEqual(pin["version"], "0.5.1")
+        self.assertEqual(pin["version"], "0.6.2")
         self.assertEqual(pin["sha256"], FakeRun.sha)
         self.assertTrue(pin["ui"])
         with open(os.path.join(self.dir, capture.STATE)) as handle:
             state = json.load(handle)
         self.assertEqual(state["source"], "stream")
-        self.assertEqual(state["screenstream"]["version"], "0.5.1")
+        self.assertEqual(state["screenstream"]["version"], "0.6.2")
         self.assertNotIn("reader_pid", state)
 
         code, out, err = run_main(
@@ -266,7 +266,7 @@ class StreamCaptureTest(unittest.TestCase):
         self.assertEqual(sidecar["recording"], "screen.mp4")
         self.assertEqual(sidecar["source"], "stream")
         self.assertFalse(sidecar["degraded"])
-        self.assertEqual(sidecar["screenstream"]["version"], "0.5.1")
+        self.assertEqual(sidecar["screenstream"]["version"], "0.6.2")
         self.assertEqual(sidecar["screenstream"]["sha256"], FakeRun.sha)
         self.assertEqual(sidecar["frames"], [BASE, BASE + 1_000_000_000,
                                              BASE + 2_000_000_000])
@@ -349,6 +349,77 @@ class StreamCaptureTest(unittest.TestCase):
         screenrecord.assert_not_called()
 
 
+class InProcessSessionTest(unittest.TestCase):
+    """The library keeps the live helper, so UI calls need no adoption round trip."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.dir = os.path.join(self.directory.name, "run")
+        patches = (
+            mock.patch.object(capture.shutil, "which",
+                              return_value="/usr/bin/adb"),
+            mock.patch.object(capture, "adb",
+                              return_value=mock.Mock(returncode=0)),
+            mock.patch.object(capture, "sample_clock",
+                              return_value={"offset": 50.0, "error": 0.0}),
+            mock.patch.object(capture, "host_clock", return_value=1.0),
+            mock.patch.object(capture, "container_pts",
+                              return_value=[0.0, 1.0, 2.0]),
+            mock.patch.object(sources, "run_class",
+                              return_value=(FakeRun, FakeRunError)),
+            mock.patch.object(
+                sources.app, "pin",
+                return_value=types.SimpleNamespace(
+                    path="/tmp/screenstream-0.6.2.apk", version="0.6.2",
+                    sha256=FakeRun.sha)),
+        )
+        for patch in patches:
+            patched = patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_mark_sequence_and_snapshot_use_the_live_run(self):
+        session = capture.Session(dir=self.dir, serial="S", source="stream",
+                                  ui=True)
+        session.start()
+        mark = session.mark("check:diag", note="after login")
+        action = session.sequence("tap-text Continue", "wait-change 5000")
+        path = session.snapshot("json")
+        recording = session.stop()
+
+        self.assertEqual(mark.device_ns, BASE + 1_000_000_000)
+        self.assertEqual(action.method, "ui_sequence")
+        self.assertEqual(action.instruction,
+                         "tap-text Continue; wait-change 5000")
+        self.assertEqual(os.path.basename(path), "snapshot-01.json")
+        mapped = {event["name"]: event for event in recording.events}
+        self.assertEqual(mapped["check:diag"]["frame"], 1)
+        self.assertEqual(mapped["check:diag"]["timed"], "device")
+        self.assertEqual(mapped["check:diag"]["data"]["note"], "after login")
+        with open(os.path.join(self.dir, "run.json")) as handle:
+            document = json.load(handle)
+        self.assertEqual([item["name"] for item in document["marks"]],
+                         ["check:diag"])
+        self.assertEqual(document["gestures"][-1]["instruction"],
+                         "tap-text Continue; wait-change 5000")
+        self.assertEqual(document["state"], "stopped")
+
+    def test_the_ui_calls_refuse_a_run_without_the_ui_stream(self):
+        session = capture.Session(dir=self.dir, serial="S", source="stream")
+        session.start()
+        for call in (lambda: session.mark("check:diag"),
+                     lambda: session.sequence("tap 1 2"),
+                     lambda: session.snapshot("json")):
+            with self.assertRaises(capture.CaptureFailed):
+                call()
+        session.stop()
+
+    def test_an_unstarted_session_has_no_ui_run(self):
+        session = capture.Session(dir=self.dir, serial="S")
+        with self.assertRaises(capture.CaptureFailed):
+            session.mark("check:diag")
+
+
 class AdoptSerialTest(unittest.TestCase):
     """A later command keeps using the device `start` recorded."""
 
@@ -364,8 +435,8 @@ class AdoptSerialTest(unittest.TestCase):
     def write_run(self, **fields):
         document = {
             "source": "screenstream",
-            "version": "0.5.1",
-            "apk": "/tmp/screenstream-0.5.1.apk",
+            "version": "0.6.2",
+            "apk": "/tmp/screenstream-0.6.2.apk",
             "apk_sha256": FakeRun.sha,
             "serial": "XPLO2EEA0001541",
             "state": "running",
@@ -427,7 +498,7 @@ class StreamFailureTest(unittest.TestCase):
                 mock.patch.object(
                     sources.app, "pin",
                     return_value=types.SimpleNamespace(
-                        path="/tmp/screenstream-0.5.1.apk", version="0.5.1",
+                        path="/tmp/screenstream-0.6.2.apk", version="0.6.2",
                         sha256=FakeRun.sha)), \
                 mock.patch.object(FakeRun, "start",
                                   side_effect=FakeRunError("no app")) as run, \
